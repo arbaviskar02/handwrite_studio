@@ -1,0 +1,18 @@
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.venv/
+venv/
+*.egg-info/
+dist/
+build/
+.DS_Store
+
+# Generated temporary outputs (keep docs/assets tracked)
+/output/
+/watch_inbox/
+handwritten_*.pdf
+print_calibration_*.pdf
+sample_notes_*.pdf
+*.tmp

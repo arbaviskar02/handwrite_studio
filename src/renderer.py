@@ -1,0 +1,999 @@
+"""Multi-page handwriting layout and rendering engine."""
+
+from __future__ import annotations
+
+import math
+from dataclasses import dataclass
+from pathlib import Path
+from typing import List, Optional, Sequence, Tuple
+
+from PIL import Image, ImageDraw, ImageFont
+
+from .fonts import FontManager, FontSpec
+from .md_parser import (
+    Block,
+    BulletItemBlock,
+    CalloutBlock,
+    CodeBlock,
+    HeadingBlock,
+    HorizontalRuleBlock,
+    InlineSpan,
+    NumberedItemBlock,
+    ParagraphBlock,
+    TableBlock,
+)
+from .paper import PaperLayout, apply_scan_effect, create_paper_page
+from .physics import (
+    HIGHLIGHTER_PRESETS,
+    INK_PRESETS,
+    RED_HEADING_RGB,
+    RGBA,
+    RGB,
+    HandwritingPhysics,
+    InkPreset,
+)
+
+
+@dataclass(frozen=True)
+class RenderConfig:
+    """User-configurable options governing handwriting layout and appearance."""
+
+    font_preset: str = "neat"
+    custom_font: Optional[Path] = None
+    ink_preset: str = "blue_ballpoint"
+    highlighter: str = "yellow"
+    paper_preset: str = "ruled"
+    title: Optional[str] = None
+    date_text: Optional[str] = None
+    page_numbers: bool = False
+    red_headings: bool = False
+    scan_effect: bool = False
+    seed: Optional[int] = None
+    font_size_px: Optional[int] = None
+    offline: bool = False
+    cache_dir: Optional[Path] = None
+    layout: PaperLayout = PaperLayout()
+
+
+@dataclass(frozen=True)
+class WordFragment:
+    """Atomic styled fragment within a word token (allows mid-word highlights/code)."""
+
+    text: str
+    span: InlineSpan
+
+
+@dataclass
+class PageCanvas:
+    """In-progress layered A4 page (paper base, highlighter overlay, ink overlay)."""
+
+    base: Image.Image
+    highlighter: Image.Image
+    ink: Image.Image
+    line_index: int = 0
+    cursor_y: float = 0.0
+
+
+class HandwritingRenderer:
+    """Renders parsed Markdown blocks into realistic 300 DPI A4 PIL Images."""
+
+    def __init__(self, config: RenderConfig, font_manager: Optional[FontManager] = None) -> None:
+        self.config = config
+        if config.ink_preset not in INK_PRESETS:
+            valid = ", ".join(sorted(INK_PRESETS))
+            raise ValueError(f"Unknown ink preset '{config.ink_preset}'. Choose from: {valid}.")
+        if config.highlighter not in HIGHLIGHTER_PRESETS:
+            valid = ", ".join(sorted(HIGHLIGHTER_PRESETS))
+            raise ValueError(f"Unknown highlighter preset '{config.highlighter}'. Choose from: {valid}.")
+
+        self.ink: InkPreset = INK_PRESETS[config.ink_preset]
+        self.highlighter_color: Optional[RGBA] = HIGHLIGHTER_PRESETS[config.highlighter]
+        self.layout = PaperLayout(
+            preset=config.paper_preset,
+            top_header_mm=config.layout.top_header_mm,
+            first_line_mm=config.layout.first_line_mm,
+            line_height_mm=config.layout.line_height_mm,
+            margin_line_mm=config.layout.margin_line_mm,
+            left_margin_mm=config.layout.left_margin_mm,
+            right_margin_mm=config.layout.right_margin_mm,
+            bottom_margin_mm=config.layout.bottom_margin_mm,
+        )
+        self.physics = HandwritingPhysics(seed=config.seed)
+        self.font_manager = font_manager or FontManager(cache_dir=config.cache_dir, offline=config.offline)
+
+        # Resolve handwriting and monospace font paths once.
+        self.hand_path, self.hand_spec, self.used_cursive_fallback = self.font_manager.get_font_pair(
+            preset=config.font_preset,
+            custom_font=config.custom_font,
+        )
+        self.mono_path, self.mono_spec = self.font_manager.resolve_mono_path(self.hand_path, self.hand_spec)
+
+        base_px = config.font_size_px if config.font_size_px else int(round(self.layout.line_height_px * 0.62))
+        self.base_font_size = max(24, base_px)
+
+        self.body_font = self._load_hand_font(1.0)
+        self.h1_font = self._load_hand_font(1.42)
+        self.h2_font = self._load_hand_font(1.22)
+        self.h3_font = self._load_hand_font(1.08)
+        self.header_font = self._load_hand_font(1.08)
+        self.meta_font = self._load_hand_font(0.76)
+        self.small_font = self._load_hand_font(0.84)
+        self.mono_font = self.font_manager.load(
+            self.mono_path,
+            int(round(self.base_font_size * self.mono_spec.size_scale)),
+            variable_weight=self.mono_spec.variable_weight,
+        )
+        self.mono_label_font = self.font_manager.load(
+            self.mono_path,
+            int(round(self.base_font_size * self.mono_spec.size_scale * 0.72)),
+            variable_weight=self.mono_spec.variable_weight,
+        )
+
+        # Cache line metric helpers.
+        self.space_w = self._measure_text("n n", self.body_font) - self._measure_text("nn", self.body_font)
+        if self.space_w <= 2:
+            self.space_w = self.base_font_size * 0.28
+
+        self.pages: List[PageCanvas] = []
+        self._base_paper_template = create_paper_page(self.layout).convert("RGBA")
+
+    def _load_hand_font(self, scale: float) -> ImageFont.FreeTypeFont:
+        return self.font_manager.load(
+            self.hand_path,
+            int(round(self.base_font_size * scale * self.hand_spec.size_scale)),
+            variable_weight=self.hand_spec.variable_weight,
+        )
+
+    def _measure_text(self, text: str, font: ImageFont.FreeTypeFont) -> float:
+        if not text:
+            return 0.0
+        try:
+            return float(font.getlength(text))
+        except Exception:
+            bbox = font.getbbox(text)
+            return float(bbox[2] - bbox[0]) if bbox else 0.0
+
+    def _ink_rgba(self, alpha: Optional[int] = None, rgb_override: Optional[RGB] = None) -> RGBA:
+        rgb = rgb_override if rgb_override is not None else self.ink.rgb
+        a = self.ink.base_alpha if alpha is None else alpha
+        return (rgb[0], rgb[1], rgb[2], max(0, min(255, a)))
+
+    def _new_page(self) -> PageCanvas:
+        self.physics.reset_page()
+        w, h = self.layout.width_px, self.layout.height_px
+        page = PageCanvas(
+            base=self._base_paper_template.copy(),
+            highlighter=Image.new("RGBA", (w, h), (0, 0, 0, 0)),
+            ink=Image.new("RGBA", (w, h), (0, 0, 0, 0)),
+            line_index=0,
+            cursor_y=self.layout.first_line_px,
+        )
+        self._draw_page_header(page)
+        self.pages.append(page)
+        return page
+
+    def _current_page(self) -> PageCanvas:
+        if not self.pages:
+            return self._new_page()
+        return self.pages[-1]
+
+    def _ensure_space(self, needed_height: float) -> PageCanvas:
+        page = self._current_page()
+        if page.cursor_y + needed_height > self.layout.bottom_px + 4.0 and page.line_index > 0:
+            return self._new_page()
+        return page
+
+    def _advance_lines(self, page: PageCanvas, count: float) -> None:
+        page.cursor_y += self.layout.line_height_px * count
+        page.line_index += max(1, int(round(count)))
+
+    def _draw_page_header(self, page: PageCanvas) -> None:
+        header_baseline = self.layout.header_line_px - 18.0
+        reserve_right = 230.0 if self.config.page_numbers else 0.0
+
+        if self.config.title and len(self.pages) == 0:
+            max_title_w = self.layout.content_width_px - reserve_right - 340.0
+            title_font = self.header_font
+            title_text = self.config.title
+            if self._measure_text(title_text, title_font) > max(200.0, max_title_w):
+                title_font = self.body_font
+            self._draw_styled_run(
+                page,
+                spans=[InlineSpan(text=title_text, bold=True)],
+                start_x=self.layout.left_px,
+                baseline_y=header_baseline,
+                font=title_font,
+                rgb_override=RED_HEADING_RGB if self.config.red_headings else None,
+                x_progress_width=max(400.0, self.layout.content_width_px),
+            )
+        elif self.config.title:
+            # Subtle running header on continuation pages.
+            self._draw_styled_run(
+                page,
+                spans=[InlineSpan(text=self.config.title, italic=True)],
+                start_x=self.layout.left_px,
+                baseline_y=header_baseline,
+                font=self.meta_font,
+                alpha_scale=0.68,
+            )
+
+        if self.config.date_text:
+            date_label = f"Date: {self.config.date_text}"
+            date_w = self._measure_text(date_label, self.meta_font)
+            date_x = self.layout.right_px - reserve_right - date_w - 16.0
+            self._draw_styled_run(
+                page,
+                spans=[InlineSpan(text=date_label)],
+                start_x=max(self.layout.left_px, date_x),
+                baseline_y=header_baseline,
+                font=self.meta_font,
+                alpha_scale=0.85,
+            )
+
+    def _stamp_page_number(self, page: PageCanvas, page_num: int, total_pages: int) -> None:
+        header_baseline = self.layout.header_line_px - 18.0
+        box_w = 186.0
+        box_h = 68.0
+        box_x1 = self.layout.right_px
+        box_x0 = box_x1 - box_w
+        box_y1 = self.layout.header_line_px - 6.0
+        box_y0 = box_y1 - box_h
+
+        ink_draw = ImageDraw.Draw(page.ink, "RGBA")
+        fill_tint: RGBA = (255, 255, 255, 110)
+        border_col = self._ink_rgba(alpha=min(230, self.ink.base_alpha - 10))
+        self.physics.draw_hand_box(ink_draw, box_x0, box_y0, box_x1, box_y1, color=border_col, width=3, fill=fill_tint, amplitude=0.9)
+
+        label = f"Pg {page_num}/{total_pages}"
+        text_w = self._measure_text(label, self.meta_font)
+        tx = box_x0 + (box_w - text_w) / 2.0
+        ty = box_y0 + box_h * 0.72
+        self._draw_styled_run(
+            page,
+            spans=[InlineSpan(text=label)],
+            start_x=tx,
+            baseline_y=ty if ty < header_baseline + 24 else header_baseline,
+            font=self.meta_font,
+            alpha_scale=0.92,
+        )
+
+    def _tokenize_words(self, spans: Sequence[InlineSpan]) -> List[List[WordFragment]]:
+        """Split inline spans into wrappable word/whitespace token units."""
+        tokens: List[List[WordFragment]] = []
+        current_word: List[WordFragment] = []
+
+        def flush_word() -> None:
+            if current_word:
+                tokens.append(list(current_word))
+                current_word.clear()
+
+        for span in spans:
+            if not span.text:
+                continue
+            buf: List[str] = []
+            for ch in span.text:
+                if ch.isspace():
+                    if buf:
+                        current_word.append(WordFragment("".join(buf), span))
+                        buf.clear()
+                    flush_word()
+                    tokens.append([WordFragment(" ", span)])
+                else:
+                    buf.append(ch)
+            if buf:
+                current_word.append(WordFragment("".join(buf), span))
+        flush_word()
+        return tokens
+
+    def _fragment_font(self, frag_span: InlineSpan, base_font: ImageFont.FreeTypeFont) -> ImageFont.FreeTypeFont:
+        if frag_span.code:
+            scale = base_font.size / max(1, self.body_font.size)
+            code_size = int(round(self.base_font_size * self.mono_spec.size_scale * scale))
+            return self.font_manager.load(
+                self.mono_path,
+                code_size,
+                variable_weight=self.mono_spec.variable_weight,
+            )
+        return base_font
+
+    def _measure_token(self, token: Sequence[WordFragment], base_font: ImageFont.FreeTypeFont) -> float:
+        total = 0.0
+        for frag in token:
+            f = self._fragment_font(frag.span, base_font)
+            total += self._measure_text(frag.text, f)
+        return total
+
+    def _wrap_spans(
+        self,
+        spans: Sequence[InlineSpan],
+        max_width: float,
+        base_font: ImageFont.FreeTypeFont,
+    ) -> List[List[InlineSpan]]:
+        """Wrap inline spans into visual lines fitting within ``max_width``."""
+        tokens = self._tokenize_words(spans)
+        if not tokens:
+            return [[]]
+
+        lines: List[List[InlineSpan]] = []
+        current_line: List[WordFragment] = []
+        current_w = 0.0
+
+        def finalize_line() -> None:
+            # Trim trailing whitespace fragments cleanly.
+            while current_line and current_line[-1].text.isspace():
+                current_line.pop()
+            merged: List[InlineSpan] = []
+            for frag in current_line:
+                if merged and merged[-1] == InlineSpan(
+                    text=merged[-1].text,
+                    bold=frag.span.bold,
+                    italic=frag.span.italic,
+                    highlight=frag.span.highlight,
+                    code=frag.span.code,
+                ):
+                    merged[-1] = InlineSpan(
+                        text=merged[-1].text + frag.text,
+                        bold=frag.span.bold,
+                        italic=frag.span.italic,
+                        highlight=frag.span.highlight,
+                        code=frag.span.code,
+                    )
+                else:
+                    merged.append(
+                        InlineSpan(
+                            text=frag.text,
+                            bold=frag.span.bold,
+                            italic=frag.span.italic,
+                            highlight=frag.span.highlight,
+                            code=frag.span.code,
+                        )
+                    )
+            lines.append(merged)
+            current_line.clear()
+
+        for token in tokens:
+            is_space = len(token) == 1 and token[0].text.isspace()
+            if is_space and not current_line:
+                continue
+
+            tok_w = self._measure_token(token, base_font)
+            if current_line and not is_space and current_w + tok_w > max_width:
+                finalize_line()
+                current_w = 0.0
+
+            # Hard-break extraordinarily long single words (e.g., long URLs/identifiers).
+            if not current_line and not is_space and tok_w > max_width:
+                chunk_text = ""
+                for frag in token:
+                    f = self._fragment_font(frag.span, base_font)
+                    for ch in frag.text:
+                        ch_w = self._measure_text(ch, f)
+                        if current_w + ch_w > max_width and current_line:
+                            finalize_line()
+                            current_w = 0.0
+                        if chunk_text:
+                            current_line.append(WordFragment(chunk_text, frag.span))
+                            chunk_text = ""
+                        current_line.append(WordFragment(ch, frag.span))
+                        current_w += ch_w
+                continue
+
+            current_line.extend(token)
+            current_w += tok_w
+
+        if current_line:
+            finalize_line()
+        return lines if lines else [[]]
+
+    def _draw_styled_run(
+        self,
+        page: PageCanvas,
+        spans: Sequence[InlineSpan],
+        start_x: float,
+        baseline_y: float,
+        font: ImageFont.FreeTypeFont,
+        rgb_override: Optional[RGB] = None,
+        x_progress_width: Optional[float] = None,
+        alpha_scale: float = 1.0,
+        disable_jitter: bool = False,
+    ) -> float:
+        """Draw inline spans onto ``page.highlighter`` and ``page.ink``. Returns final X coordinate."""
+        x = start_x
+        line_phase = self.physics.new_line_phase()
+        progress_w = x_progress_width or self.layout.content_width_px
+        char_idx = 0
+
+        # Track contiguous highlight segments so a single marker stroke spans adjacent highlighted words.
+        hl_start_x: Optional[float] = None
+        hl_top_y = baseline_y - font.size * 0.78
+        hl_bot_y = baseline_y + font.size * 0.24
+
+        code_start_x: Optional[float] = None
+        hl_draw = ImageDraw.Draw(page.highlighter, "RGBA")
+
+        def flush_highlight(end_x: float) -> None:
+            nonlocal hl_start_x
+            if hl_start_x is not None and self.highlighter_color is not None and end_x > hl_start_x + 2.0:
+                self.physics.draw_highlighter_stroke(
+                    page.highlighter,
+                    hl_start_x,
+                    hl_top_y,
+                    end_x,
+                    hl_bot_y,
+                    self.highlighter_color,
+                )
+            hl_start_x = None
+
+        def flush_code_bg(end_x: float) -> None:
+            nonlocal code_start_x
+            if code_start_x is not None and end_x > code_start_x + 2.0:
+                pad_x = 5.0
+                fill_col: RGBA = (224, 228, 236, 118)
+                hl_draw.rounded_rectangle(
+                    [code_start_x - pad_x, baseline_y - font.size * 0.76, end_x + pad_x, baseline_y + font.size * 0.22],
+                    radius=5,
+                    fill=fill_col,
+                )
+                code_start_x = None
+
+        for span in spans:
+            if not span.text:
+                continue
+            cur_font = self._fragment_font(span, font)
+            span_start_x = x
+
+            if span.highlight and hl_start_x is None:
+                hl_start_x = span_start_x
+            elif not span.highlight and hl_start_x is not None:
+                flush_highlight(x)
+
+            if span.code and code_start_x is None:
+                code_start_x = span_start_x
+            elif not span.code and code_start_x is not None:
+                flush_code_bg(x)
+
+            for ch in span.text:
+                adv = self._measure_text(ch, cur_font)
+                if ch == " ":
+                    gap = adv if (disable_jitter or span.code) else self.physics.word_gap(adv)
+                    x += gap
+                    char_idx += 1
+                    continue
+                if ch == "\t":
+                    x += adv * 4.0
+                    char_idx += 1
+                    continue
+
+                x_prog = (x - self.layout.left_px) / max(1.0, progress_w)
+                if disable_jitter:
+                    dx = 0.0
+                    dy = 0.0
+                    angle = 0.0
+                    alpha = int(min(255, round(self.ink.base_alpha * alpha_scale)))
+                elif span.code:
+                    tf = self.physics.glyph_transform(self.ink, char_idx, x_prog, line_phase, emphasize=span.bold)
+                    dx = tf.dx * 0.35
+                    dy = tf.dy * 0.35
+                    angle = tf.angle_deg * 0.35
+                    alpha = int(min(255, round(tf.alpha * alpha_scale)))
+                else:
+                    tf = self.physics.glyph_transform(self.ink, char_idx, x_prog, line_phase, emphasize=span.bold)
+                    dx = tf.dx
+                    dy = tf.dy
+                    angle = tf.angle_deg
+                    alpha = int(min(255, round(tf.alpha * alpha_scale)))
+
+                glyph_rgb = rgb_override
+                if span.code and glyph_rgb is None:
+                    glyph_rgb = (40, 52, 72)
+
+                glyph_img, ax, ay = self.physics.render_glyph(
+                    ch,
+                    cur_font,
+                    self.ink,
+                    angle_deg=angle,
+                    alpha=alpha,
+                    rgb_override=glyph_rgb,
+                    bold=span.bold,
+                    italic=span.italic and not span.code,
+                )
+                dest_x = int(round(x + dx - ax))
+                dest_y = int(round(baseline_y + dy - ay))
+                page.ink.alpha_composite(glyph_img, dest=(dest_x, dest_y))
+                x += adv + (0.0 if disable_jitter or span.code else dx * 0.4)
+                char_idx += 1
+
+        flush_highlight(x)
+        flush_code_bg(x)
+        return x
+
+    def _render_heading(self, block: HeadingBlock) -> None:
+        lh = self.layout.line_height_px
+        if block.level == 1:
+            font = self.h1_font
+            extra_top = 0.28
+            extra_bottom = 0.55
+            underline_kind = "double"
+            rgb_override = RED_HEADING_RGB if self.config.red_headings else None
+        elif block.level == 2:
+            font = self.h2_font
+            extra_top = 0.22
+            extra_bottom = 0.38
+            underline_kind = "wavy"
+            rgb_override = RED_HEADING_RGB if self.config.red_headings else None
+        else:
+            font = self.h3_font
+            extra_top = 0.12
+            extra_bottom = 0.25
+            underline_kind = "single"
+            rgb_override = None
+
+        wrapped = self._wrap_spans(block.spans, self.layout.content_width_px, font)
+        needed = (len(wrapped) + extra_top + extra_bottom) * lh
+        page = self._ensure_space(needed)
+        if page.line_index > 0:
+            self._advance_lines(page, extra_top)
+
+        ink_draw = ImageDraw.Draw(page.ink, "RGBA")
+        ul_rgb = rgb_override if rgb_override is not None else self.ink.rgb
+        ul_color = (ul_rgb[0], ul_rgb[1], ul_rgb[2], min(240, self.ink.base_alpha))
+
+        for spans_line in wrapped:
+            # Headings sit bolded and slightly larger; keep bottom near a ruled baseline.
+            baseline_y = page.cursor_y
+            start_x = self.layout.left_px + self.physics.line_left_offset(page.line_index) * 0.5
+            bold_spans = [
+                InlineSpan(s.text, bold=True, italic=s.italic, highlight=s.highlight, code=s.code)
+                for s in spans_line
+            ]
+            end_x = self._draw_styled_run(
+                page,
+                bold_spans,
+                start_x=start_x,
+                baseline_y=baseline_y,
+                font=font,
+                rgb_override=rgb_override,
+            )
+            ul_y = baseline_y + 11.0
+            if underline_kind == "double":
+                self.physics.draw_double_underline(ink_draw, start_x - 2.0, end_x + 8.0, ul_y, ul_color, width=4, gap=8.0)
+            elif underline_kind == "wavy":
+                self.physics.draw_wavy_underline(ink_draw, start_x - 2.0, end_x + 6.0, ul_y + 2.0, ul_color, width=3, wave_amp=3.4, wavelength=24.0)
+            else:
+                self.physics.draw_hand_line(ink_draw, start_x, ul_y, end_x + 4.0, ul_y, ul_color, width=2, amplitude=1.1)
+            self._advance_lines(page, 1.15 if block.level == 1 else 1.0)
+
+        self._advance_lines(page, extra_bottom)
+
+    def _render_paragraph(self, block: ParagraphBlock) -> None:
+        wrapped = self._wrap_spans(block.spans, self.layout.content_width_px, self.body_font)
+        for idx, line_spans in enumerate(wrapped):
+            page = self._ensure_space(self.layout.line_height_px * 0.4)
+            start_x = self.layout.left_px + self.physics.line_left_offset(page.line_index)
+            self._draw_styled_run(page, line_spans, start_x=start_x, baseline_y=page.cursor_y, font=self.body_font)
+            self._advance_lines(page, 1.0)
+        if wrapped:
+            self._advance_lines(self._current_page(), 0.25)
+
+    def _render_bullet_item(self, block: BulletItemBlock) -> None:
+        indent_px = 42.0 + block.indent * 52.0
+        text_x_base = self.layout.left_px + indent_px
+        max_w = max(200.0, self.layout.right_px - text_x_base)
+        wrapped = self._wrap_spans(block.spans, max_w, self.body_font)
+
+        for idx, line_spans in enumerate(wrapped):
+            page = self._ensure_space(self.layout.line_height_px * 0.4)
+            wave = self.physics.line_left_offset(page.line_index)
+            line_x = text_x_base + wave
+            if idx == 0:
+                ink_draw = ImageDraw.Draw(page.ink, "RGBA")
+                mx = line_x - 24.0
+                my = page.cursor_y - self.body_font.size * 0.30
+                marker_col = self._ink_rgba(alpha=min(245, self.ink.base_alpha + 8))
+                if block.marker == "dash":
+                    self.physics.draw_hand_line(ink_draw, mx - 11.0, my, mx + 9.0, my + 0.5, marker_col, width=4, amplitude=0.7, segments=2)
+                elif block.marker == "circle":
+                    self.physics.draw_hand_circle(ink_draw, mx, my, 7.5, 7.0, marker_col, width=3)
+                else:
+                    # Filled organic dot.
+                    r = 6.2
+                    ink_draw.ellipse([mx - r, my - r, mx + r, my + r], fill=marker_col)
+            self._draw_styled_run(page, line_spans, start_x=line_x, baseline_y=page.cursor_y, font=self.body_font)
+            self._advance_lines(page, 1.0)
+
+    def _render_numbered_item(self, block: NumberedItemBlock) -> None:
+        indent_px = 68.0 + block.indent * 52.0
+        text_x_base = self.layout.left_px + indent_px
+        max_w = max(200.0, self.layout.right_px - text_x_base)
+        wrapped = self._wrap_spans(block.spans, max_w, self.body_font)
+
+        for idx, line_spans in enumerate(wrapped):
+            page = self._ensure_space(self.layout.line_height_px * 0.4)
+            wave = self.physics.line_left_offset(page.line_index)
+            line_x = text_x_base + wave
+            if idx == 0:
+                ink_draw = ImageDraw.Draw(page.ink, "RGBA")
+                num_str = str(block.number)
+                cx = line_x - 36.0
+                cy = page.cursor_y - self.body_font.size * 0.30
+                rx = 21.0 if len(num_str) <= 1 else 26.0
+                ry = 21.0
+                circle_col = self._ink_rgba(alpha=min(235, self.ink.base_alpha))
+                self.physics.draw_hand_circle(ink_draw, cx, cy, rx, ry, circle_col, width=3)
+                nw = self._measure_text(num_str, self.small_font)
+                self._draw_styled_run(
+                    page,
+                    [InlineSpan(text=num_str, bold=True)],
+                    start_x=cx - nw / 2.0,
+                    baseline_y=page.cursor_y - 2.0,
+                    font=self.small_font,
+                )
+            self._draw_styled_run(page, line_spans, start_x=line_x, baseline_y=page.cursor_y, font=self.body_font)
+            self._advance_lines(page, 1.0)
+
+    def _wrap_code_lines(self, code: str, max_chars: int) -> List[str]:
+        out: List[str] = []
+        raw_lines = code.split("\n")
+        for raw in raw_lines:
+            expanded = raw.expandtabs(4)
+            if len(expanded) <= max_chars:
+                out.append(expanded)
+                continue
+            lead_spaces = len(expanded) - len(expanded.lstrip(" "))
+            prefix = " " * min(lead_spaces + 2, max(0, max_chars // 3))
+            cur = expanded
+            first = True
+            while len(cur) > max_chars:
+                split_at = cur.rfind(" ", 0, max_chars)
+                if split_at <= lead_spaces:
+                    split_at = max_chars
+                out.append(cur[:split_at])
+                cur = prefix + cur[split_at:].lstrip(" ")
+                first = False
+                if not first and len(out) > 200:
+                    break
+            if cur:
+                out.append(cur)
+        return out or [""]
+
+    def _render_code_block(self, block: CodeBlock) -> None:
+        lh = self.layout.line_height_px
+        code_step = lh * 0.72
+        indent_x = self.layout.left_px + 34.0
+        box_x0 = indent_x
+        box_x1 = self.layout.right_px - 18.0
+        pad_x = 28.0
+        pad_y = 24.0
+        inner_w = max(200.0, (box_x1 - box_x0) - pad_x * 2)
+
+        char_w = max(8.0, self._measure_text("M", self.mono_font))
+        max_chars = max(18, int(inner_w // char_w))
+        code_lines = self._wrap_code_lines(block.code, max_chars)
+
+        remaining = list(code_lines)
+        first_chunk = True
+        while remaining:
+            page = self._current_page()
+            avail_h = self.layout.bottom_px - page.cursor_y
+            max_rows_here = int((avail_h - pad_y * 2 - 20.0) // code_step)
+            if max_rows_here < 2 and page.line_index > 0:
+                page = self._new_page()
+                avail_h = self.layout.bottom_px - page.cursor_y
+                max_rows_here = max(2, int((avail_h - pad_y * 2 - 20.0) // code_step))
+
+            chunk_rows = remaining[: max(1, max_rows_here)]
+            remaining = remaining[len(chunk_rows) :]
+
+            box_y0 = page.cursor_y - lh * 0.42
+            box_y1 = box_y0 + pad_y * 2 + len(chunk_rows) * code_step
+
+            # Draw faint code paper fill + dashed hand-sketched frame.
+            bg_draw = ImageDraw.Draw(page.highlighter, "RGBA")
+            bg_draw.rounded_rectangle([box_x0, box_y0, box_x1, box_y1], radius=8, fill=(238, 241, 246, 132))
+            ink_draw = ImageDraw.Draw(page.ink, "RGBA")
+            border_col = self._ink_rgba(alpha=min(210, self.ink.base_alpha - 20), rgb_override=(52, 66, 92))
+            self.physics.draw_hand_box(
+                ink_draw,
+                box_x0,
+                box_y0,
+                box_x1,
+                box_y1,
+                color=border_col,
+                width=3,
+                dashed=True,
+                amplitude=1.0,
+            )
+
+            # Optional small language tag cleanly interrupting the top-left border.
+            if first_chunk and block.language:
+                tag_text = f" {block.language} "
+                tw = self._measure_text(tag_text, self.mono_label_font)
+                tx0 = box_x0 + 22.0
+                ty0 = box_y0 - 15.0
+                paper_bg = self._base_paper_template.getpixel((int(box_x0 + 30), int(max(0, box_y0 - 20))))
+                pill_rgb = paper_bg[:3]
+                ink_draw.rectangle([tx0, ty0, tx0 + tw + 6, ty0 + 30], fill=(pill_rgb[0], pill_rgb[1], pill_rgb[2], 250))
+                self._draw_styled_run(
+                    page,
+                    [InlineSpan(text=tag_text, code=True)],
+                    start_x=tx0 + 2,
+                    baseline_y=box_y0 + 7.0,
+                    font=self.mono_label_font,
+                    rgb_override=(64, 78, 108),
+                    alpha_scale=0.95,
+                    disable_jitter=True,
+                )
+            first_chunk = False
+
+            cur_y = box_y0 + pad_y + self.mono_font.size * 0.92
+            for code_line in chunk_rows:
+                self._draw_styled_run(
+                    page,
+                    [InlineSpan(text=code_line, code=True)],
+                    start_x=box_x0 + pad_x,
+                    baseline_y=cur_y,
+                    font=self.mono_font,
+                    rgb_override=(34, 42, 58),
+                    x_progress_width=inner_w,
+                )
+                cur_y += code_step
+
+            # Snap cursor back cleanly onto the next page baseline below the box.
+            next_line_idx = max(page.line_index + 1, int(math.ceil((box_y1 + lh * 0.35 - self.layout.first_line_px) / lh)))
+            page.line_index = next_line_idx
+            page.cursor_y = self.layout.first_line_px + next_line_idx * lh
+            if remaining:
+                self._new_page()
+
+    def _render_callout(self, block: CalloutBlock) -> None:
+        lh = self.layout.line_height_px
+        bracket_x = self.layout.left_px + 28.0
+        text_x = bracket_x + 34.0
+        max_w = max(220.0, self.layout.right_px - text_x - 10.0)
+
+        all_lines: List[Tuple[List[InlineSpan], bool]] = []
+        for p_idx, para in enumerate(block.paragraphs):
+            spans = list(para)
+            if p_idx == 0 and block.label:
+                spans = [InlineSpan(text=f"{block.label} ", bold=True)] + spans
+            wrapped = self._wrap_spans(spans, max_w, self.body_font)
+            for l_spans in wrapped:
+                all_lines.append((l_spans, False))
+            if p_idx + 1 < len(block.paragraphs):
+                all_lines.append(([], True))
+        if not all_lines and block.label:
+            all_lines.append(([InlineSpan(text=block.label, bold=True)], False))
+
+        total_h = max(1, len(all_lines)) * lh
+        page = self._ensure_space(min(total_h, lh * 3.0))
+        start_y = page.cursor_y
+        start_line_y = start_y - self.body_font.size * 0.72
+        accent_rgb = RED_HEADING_RGB if block.kind in ("important", "warning", "caution") else self.ink.rgb
+        accent_col = (accent_rgb[0], accent_rgb[1], accent_rgb[2], min(240, self.ink.base_alpha))
+
+        # Draw star icon in the left margin for Important/Warning callouts.
+        def draw_margin_decoration(target_page: PageCanvas, y0: float, y1: float, draw_star: bool) -> None:
+            ink_draw = ImageDraw.Draw(target_page.ink, "RGBA")
+            self.physics.draw_hand_bracket(ink_draw, bracket_x, y0, y1, color=accent_col, width=4, lip=14.0)
+            if draw_star:
+                star_cx = self.layout.left_px - 4.0
+                star_cy = y0 + 26.0
+                self.physics.draw_hand_star(ink_draw, star_cx, star_cy, radius=18.0, color=accent_col, width=3)
+
+        is_important = block.kind in ("important", "warning", "caution")
+        chunk_start_y = start_line_y
+        active_page = page
+        drew_star = False
+
+        for line_spans, is_gap in all_lines:
+            if active_page.cursor_y > self.layout.bottom_px and active_page.line_index > 0:
+                draw_margin_decoration(active_page, chunk_start_y, active_page.cursor_y - lh * 0.72, is_important and not drew_star)
+                drew_star = True
+                active_page = self._new_page()
+                chunk_start_y = active_page.cursor_y - self.body_font.size * 0.72
+
+            if is_gap:
+                self._advance_lines(active_page, 0.5)
+                continue
+
+            wave = self.physics.line_left_offset(active_page.line_index) * 0.45
+            # Tint the callout label slightly crimson when Important/Warning.
+            if is_important and line_spans and block.label and line_spans[0].text.startswith(block.label):
+                label_len = len(block.label)
+                head_text = line_spans[0].text[:label_len]
+                tail_text = line_spans[0].text[label_len:]
+                end_x = self._draw_styled_run(
+                    active_page,
+                    [InlineSpan(text=head_text, bold=True)],
+                    start_x=text_x + wave,
+                    baseline_y=active_page.cursor_y,
+                    font=self.body_font,
+                    rgb_override=RED_HEADING_RGB,
+                )
+                rem_spans = ([InlineSpan(text=tail_text, bold=line_spans[0].bold)] if tail_text else []) + list(line_spans[1:])
+                self._draw_styled_run(
+                    active_page,
+                    rem_spans,
+                    start_x=end_x,
+                    baseline_y=active_page.cursor_y,
+                    font=self.body_font,
+                )
+            else:
+                self._draw_styled_run(
+                    active_page,
+                    line_spans,
+                    start_x=text_x + wave,
+                    baseline_y=active_page.cursor_y,
+                    font=self.body_font,
+                )
+            self._advance_lines(active_page, 1.0)
+
+        end_line_y = active_page.cursor_y - lh + self.body_font.size * 0.25
+        draw_margin_decoration(active_page, chunk_start_y, max(chunk_start_y + 38.0, end_line_y), is_important and not drew_star)
+        self._advance_lines(active_page, 0.35)
+
+    def _compute_table_col_widths(self, table: TableBlock, total_w: float) -> List[float]:
+        col_count = len(table.headers)
+        if col_count == 0:
+            return []
+        cell_font = self.small_font
+        weights: List[float] = []
+        for c in range(col_count):
+            max_len = self._measure_text("".join(s.text for s in table.headers[c]), cell_font) + 46.0
+            for row in table.rows:
+                if c < len(row):
+                    w = self._measure_text("".join(s.text for s in row[c]), cell_font) + 46.0
+                    max_len = max(max_len, w)
+            weights.append(max(120.0, min(max_len, total_w * 0.55)))
+
+        s = sum(weights)
+        if s <= 0:
+            return [total_w / col_count] * col_count
+        scaled = [total_w * (w / s) for w in weights]
+        # Ensure every column keeps a readable minimum width.
+        min_w = min(130.0, total_w / col_count)
+        scaled = [max(min_w, w) for w in scaled]
+        fix_s = sum(scaled)
+        return [total_w * (w / fix_s) for w in scaled]
+
+    def _draw_table_row(
+        self,
+        page: PageCanvas,
+        y_top: float,
+        col_widths: List[float],
+        alignments: List[str],
+        cells: List[List[InlineSpan]],
+        is_header: bool,
+    ) -> float:
+        cell_font = self.small_font
+        row_step = self.layout.line_height_px * 0.72
+        pad_x = 18.0
+        pad_y = 14.0
+
+        wrapped_cells: List[List[List[InlineSpan]]] = []
+        max_lines = 1
+        for c, w in enumerate(col_widths):
+            spans = cells[c] if c < len(cells) else []
+            if is_header:
+                spans = [InlineSpan(s.text, bold=True, italic=s.italic, highlight=s.highlight, code=s.code) for s in spans]
+            lines = self._wrap_spans(spans, max(40.0, w - pad_x * 2), cell_font)
+            wrapped_cells.append(lines)
+            max_lines = max(max_lines, len(lines))
+
+        row_h = pad_y * 2 + max_lines * row_step
+        x0 = self.layout.left_px + 8.0
+        x1 = x0 + sum(col_widths)
+        y_bot = y_top + row_h
+
+        if is_header:
+            hl_draw = ImageDraw.Draw(page.highlighter, "RGBA")
+            hl_draw.rectangle([x0, y_top, x1, y_bot], fill=(230, 236, 246, 138))
+
+        ink_draw = ImageDraw.Draw(page.ink, "RGBA")
+        grid_col = self._ink_rgba(alpha=min(220, self.ink.base_alpha - 12))
+        self.physics.draw_hand_line(ink_draw, x0, y_bot, x1, y_bot, grid_col, width=3 if is_header else 2, amplitude=0.95)
+
+        cx = x0
+        for c, w in enumerate(col_widths):
+            self.physics.draw_hand_line(ink_draw, cx, y_top, cx, y_bot, grid_col, width=2, amplitude=0.8)
+            align = alignments[c] if c < len(alignments) else "left"
+            lines = wrapped_cells[c]
+            text_y = y_top + pad_y + cell_font.size * 0.85
+            for line_spans in lines:
+                lw = sum(
+                    self._measure_text(s.text, self._fragment_font(s, cell_font))
+                    for s in line_spans
+                )
+                if align == "center":
+                    tx = cx + max(pad_x, (w - lw) / 2.0)
+                elif align == "right":
+                    tx = cx + max(pad_x, w - pad_x - lw)
+                else:
+                    tx = cx + pad_x
+                self._draw_styled_run(
+                    page,
+                    line_spans,
+                    start_x=tx,
+                    baseline_y=text_y,
+                    font=cell_font,
+                    x_progress_width=max(100.0, w),
+                )
+                text_y += row_step
+            cx += w
+        self.physics.draw_hand_line(ink_draw, x1, y_top, x1, y_bot, grid_col, width=2, amplitude=0.8)
+        return y_bot
+
+    def _render_table(self, block: TableBlock) -> None:
+        if not block.headers:
+            return
+        total_w = self.layout.content_width_px - 16.0
+        col_widths = self._compute_table_col_widths(block, total_w)
+        x0 = self.layout.left_px + 8.0
+        x1 = x0 + sum(col_widths)
+        lh = self.layout.line_height_px
+        est_header_h = lh * 1.1
+        page = self._ensure_space(est_header_h * 2.1)
+
+        def start_table_on_page(p: PageCanvas) -> float:
+            y_top = p.cursor_y - lh * 0.45
+            ink_draw = ImageDraw.Draw(p.ink, "RGBA")
+            grid_col = self._ink_rgba(alpha=min(220, self.ink.base_alpha - 12))
+            self.physics.draw_hand_line(ink_draw, x0, y_top, x1, y_top, grid_col, width=3, amplitude=1.0)
+            return self._draw_table_row(p, y_top, col_widths, block.alignments, block.headers, is_header=True)
+
+        y_cur = start_table_on_page(page)
+        for row in block.rows:
+            est_row_h = lh * 0.95
+            if y_cur + est_row_h > self.layout.bottom_px and page.line_index > 0:
+                page = self._new_page()
+                y_cur = start_table_on_page(page)
+            y_cur = self._draw_table_row(page, y_cur, col_widths, block.alignments, row, is_header=False)
+
+        next_idx = max(page.line_index + 1, int(math.ceil((y_cur + lh * 0.45 - self.layout.first_line_px) / lh)))
+        page.line_index = next_idx
+        page.cursor_y = self.layout.first_line_px + next_idx * lh
+
+    def _render_hr(self) -> None:
+        page = self._ensure_space(self.layout.line_height_px)
+        ink_draw = ImageDraw.Draw(page.ink, "RGBA")
+        y = page.cursor_y - self.layout.line_height_px * 0.25
+        col = self._ink_rgba(alpha=min(200, self.ink.base_alpha - 25))
+        self.physics.draw_hand_line(ink_draw, self.layout.left_px + 24, y, self.layout.right_px - 24, y, col, width=2, amplitude=1.4)
+        self._advance_lines(page, 0.75)
+
+    def render_blocks(self, blocks: Sequence[Block]) -> List[Image.Image]:
+        """Render parsed Markdown blocks into finished A4 @ 300 DPI RGB Images."""
+        self.pages = []
+        self._new_page()
+
+        for block in blocks:
+            if isinstance(block, HeadingBlock):
+                self._render_heading(block)
+            elif isinstance(block, ParagraphBlock):
+                self._render_paragraph(block)
+            elif isinstance(block, BulletItemBlock):
+                self._render_bullet_item(block)
+            elif isinstance(block, NumberedItemBlock):
+                self._render_numbered_item(block)
+            elif isinstance(block, CodeBlock):
+                self._render_code_block(block)
+            elif isinstance(block, CalloutBlock):
+                self._render_callout(block)
+            elif isinstance(block, TableBlock):
+                self._render_table(block)
+            elif isinstance(block, HorizontalRuleBlock):
+                self._render_hr()
+
+        total_pages = len(self.pages)
+        rendered: List[Image.Image] = []
+        for idx, page in enumerate(self.pages, start=1):
+            if self.config.page_numbers:
+                self._stamp_page_number(page, idx, total_pages)
+            combined = Image.alpha_composite(page.base, page.highlighter)
+            combined = Image.alpha_composite(combined, page.ink).convert("RGB")
+            if self.config.scan_effect:
+                page_seed = (self.config.seed + idx * 997) if self.config.seed is not None else None
+                combined = apply_scan_effect(combined, seed=page_seed)
+            rendered.append(combined)
+
+        return rendered
