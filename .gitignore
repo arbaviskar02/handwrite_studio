@@ -16,3 +16,5 @@ handwritten_*.pdf
 print_calibration_*.pdf
 sample_notes_*.pdf
 *.tmp
+
+*.pdf
