@@ -4,12 +4,12 @@
   "default_slot": "blend",
   "slots": {
     "blend": {
-      "file": "anant_neat_blend.ttf",
-      "display_name": "Anant Neat Blend",
-      "description": "Default prose and body handwriting font",
+      "file": "anant_blend.ttf",
+      "display_name": "Anant Blend",
+      "description": "Blended handwriting slot",
       "fallback_preset": "neat",
       "size_scale": 1.0,
-      "variable_weight": null
+      "variable_weight": 400
     },
     "playpen": {
       "file": "PlaypenSans-Regular.ttf",
