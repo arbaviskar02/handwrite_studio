@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""handwrite_studio — Offline-capable Markdown-to-handwritten A4 PDF CLI agent."""
+"""handwrite_studio — Modular A4 handwritten PDF studio CLI agent."""
 
 from __future__ import annotations
 
@@ -12,13 +12,21 @@ from typing import List, Optional, Sequence
 
 import pyperclip
 
-from src.fonts import FONT_PRESETS, FontManager, FontUnavailableError
-from src.md_parser import parse_markdown
-from src.paper import PAPER_PRESETS, PaperLayout, render_print_calibration_page
+from src.effects import ALL_HIGHLIGHTER_NAMES, INK_PRESETS, resolve_highlighter_name
+from src.fonts import (
+    FONT_MODES,
+    FONT_PRESETS,
+    FONT_SLOTS,
+    FontManager,
+    FontUnavailableError,
+    promote_font_to_slot,
+    validate_font_file,
+)
+from src.paper import PAPER_CHOICES, PaperLayout, normalize_paper_preset, render_print_calibration_page
+from src.parser import parse_markdown
 from src.pdf_builder import save_images_as_pdf
-from src.physics import HIGHLIGHTER_PRESETS, INK_PRESETS
 from src.renderer import HandwritingRenderer, RenderConfig
-from src.watcher import start_folder_watcher
+from src.watcher import SUPPORTED_EXTENSIONS, start_folder_watcher
 
 
 def default_output_path(prefix: str = "handwritten") -> Path:
@@ -28,39 +36,53 @@ def default_output_path(prefix: str = "handwritten") -> Path:
 
 
 def build_parser() -> argparse.ArgumentParser:
-    """Build the CLI argument parser."""
+    """Build the backward-compatible studio CLI argument parser."""
     parser = argparse.ArgumentParser(
         prog="handwrite_studio.py",
-        description="Convert Markdown/text notes, clipboard text, or watched folders into realistic 300 DPI handwritten A4 PDFs.",
+        description="Convert Markdown/text notes, clipboard text, watched folders, or batch folders into realistic 300 DPI handwritten A4 PDFs.",
         formatter_class=argparse.ArgumentDefaultsHelpFormatter,
     )
 
     src_group = parser.add_mutually_exclusive_group()
     src_group.add_argument("-i", "--input", type=Path, help="Input Markdown (.md) or text (.txt) file.")
+    src_group.add_argument("-b", "--batch", type=Path, help="Batch-render all .md/.txt files in a folder to --out-dir (leaves sources untouched).")
     src_group.add_argument("-c", "--clipboard", action="store_true", help="Read note text from system clipboard via pyperclip.")
-    src_group.add_argument("-w", "--watch", type=Path, help="Watch a folder for incoming .md/.txt files; moves processed files to <folder>/processed/.")
+    src_group.add_argument("-w", "--watch", type=Path, help="Watch a folder for new/modified .md/.txt files; moves processed files to <folder>/processed/.")
     src_group.add_argument("--print-calibration", action="store_true", help="Generate a 1-page A4 alignment test grid for pre-ruled sheets.")
     src_group.add_argument("--download-fonts", action="store_true", help="Pre-download and cache all built-in handwriting fonts for offline use.")
+    src_group.add_argument("--validate-font", type=Path, default=None, help="Run the font validation gate on a .ttf/.otf file before promoting it into a slot.")
 
-    parser.add_argument("-o", "--output", type=Path, help="Output PDF path (or output directory when using --watch). Auto-timestamped if omitted.")
-    parser.add_argument("--seed", type=int, default=None, help="Integer RNG seed for reproducible jitter, drift, and scan texture.")
+    parser.add_argument("-o", "--output", type=Path, help="Output PDF path (or output directory for --batch/--watch). Auto-timestamped if omitted.")
+    parser.add_argument("--out-dir", "--output-dir", dest="output_dir", type=Path, default=None, help="Output directory for --batch or --watch mode.")
+    parser.add_argument("--preview-png", type=Path, default=None, help="Optional path to also save a PNG preview of page 1.")
+    parser.add_argument("--seed", type=int, default=None, help="Integer RNG seed for reproducible jitter, slant drift, and scan shader.")
 
     style = parser.add_argument_group("Fonts, Ink & Highlighting")
-    style.add_argument("--font", choices=sorted(FONT_PRESETS), default="neat", help="Built-in handwriting font preset.")
+    style.add_argument("--font-slot", choices=FONT_SLOTS, default=None, help="4-slot font selector backed by config/fonts.json (blend, playpen, cursive, wildcard).")
+    style.add_argument("--font-mode", choices=FONT_MODES, default="document", help="'document' uses one slot/preset globally; 'element' routes body/heading/quote/code via config/fonts.json.")
+    style.add_argument("--font-config", type=Path, default=None, help="Path to custom fonts.json config file (default config/fonts.json).")
+    style.add_argument("--font", choices=sorted(FONT_PRESETS), default="neat", help="Legacy preset selector (used when --font-slot and --custom-font are omitted).")
     style.add_argument("--custom-font", type=Path, default=None, help="Path to a custom local .ttf/.otf font file.")
     style.add_argument("--font-size", type=int, default=None, help="Override base font size in pixels at 300 DPI.")
-    style.add_argument("--ink", choices=sorted(INK_PRESETS), default="blue_ballpoint", help="Ink instrument preset.")
-    style.add_argument("--highlighter", choices=sorted(HIGHLIGHTER_PRESETS), default="yellow", help="Translucent marker color for ==highlighted== spans.")
+    style.add_argument("--ink", choices=sorted(INK_PRESETS), default="dark_gel", help="Ink instrument preset.")
+    style.add_argument("--highlighter", choices=ALL_HIGHLIGHTER_NAMES, default="yellow_pastel", help="Default highlighter preset for ==highlighted== spans.")
     style.add_argument("--red-headings", action="store_true", help="Use crimson ink contrast for # and ## headings.")
+    style.add_argument("--circle-headers", action="store_true", help="Draw a hand-looped circle annotation around H1 headings.")
     style.add_argument("--offline", action="store_true", help="Fail immediately if fonts are not cached instead of attempting downloads.")
     style.add_argument("--cache-dir", type=Path, default=None, help="Override font cache directory (default ~/.cache/handwrite_studio/fonts).")
 
+    validate_grp = parser.add_argument_group("Font Validation Gate")
+    validate_grp.add_argument("--validate-out", type=Path, default=None, help="Output PNG path for the --validate-font visual inspection card.")
+    validate_grp.add_argument("--promote-slot", choices=FONT_SLOTS, default=None, help="If --validate-font passes, copy the font into fonts/custom/ and assign it to this slot in config/fonts.json.")
+
     paper = parser.add_argument_group("Paper, Metadata & Calibration")
-    paper.add_argument("--paper", choices=PAPER_PRESETS, default="ruled", help="A4 300 DPI paper background preset.")
-    paper.add_argument("--title", type=str, default=None, help="Handwritten header title on page 1 (running header on later pages).")
-    paper.add_argument("--date", type=str, default=date.today().strftime("%Y-%m-%d"), help="Header date string (pass '' to hide).")
-    paper.add_argument("--page-numbers", action="store_true", help="Draw handwritten page numbers inside a top-right box.")
-    paper.add_argument("--scan-effect", action="store_true", help="Apply subtle texture, warm lighting gradient, and slight flatbed skew.")
+    paper.add_argument("--paper", choices=PAPER_CHOICES, default="ruled", help="A4 300 DPI paper background preset ('unruled' is an alias for 'plain').")
+    paper.add_argument("--title", type=str, default=None, help="Handwritten header/footer document title.")
+    paper.add_argument("--date", type=str, default=date.today().strftime("%Y-%m-%d"), help="Header/footer date string (pass '' to hide).")
+    paper.add_argument("--page-numbers", action="store_true", help="Draw handwritten page numbers inside a top-right box (Pg X/Y).")
+    paper.add_argument("--footer", action="store_true", help="Draw bottom metadata footer (title/custom text, date, and 'Page X of Y').")
+    paper.add_argument("--footer-text", type=str, default=None, help="Override left-side footer label (defaults to --title).")
+    paper.add_argument("--scan", "--scan-effect", dest="scan_effect", action="store_true", help="Apply scan-effect shader (grain, vignette, 0.2-0.5 deg skew, light contrast compression).")
     paper.add_argument("--first-line-mm", type=float, default=34.0, help="Y position (mm) of the first body baseline.")
     paper.add_argument("--line-height-mm", type=float, default=8.0, help="Line pitch spacing (mm) between baselines.")
     paper.add_argument("--margin-line-mm", type=float, default=24.0, help="X position (mm) of the vertical margin rule.")
@@ -77,7 +99,7 @@ def build_parser() -> argparse.ArgumentParser:
 
 def _build_layout(args: argparse.Namespace) -> PaperLayout:
     return PaperLayout(
-        preset=args.paper,
+        preset=normalize_paper_preset(args.paper),
         first_line_mm=args.first_line_mm,
         line_height_mm=args.line_height_mm,
         margin_line_mm=args.margin_line_mm,
@@ -91,14 +113,20 @@ def _build_render_config(args: argparse.Namespace, title_override: Optional[str]
     date_text = args.date if args.date != "" else None
     return RenderConfig(
         font_preset=args.font,
+        font_slot=args.font_slot,
+        font_mode=args.font_mode,
+        font_config=args.font_config,
         custom_font=args.custom_font,
         ink_preset=args.ink,
-        highlighter=args.highlighter,
-        paper_preset=args.paper,
+        highlighter=resolve_highlighter_name(args.highlighter),
+        paper_preset=normalize_paper_preset(args.paper),
         title=title_override if title_override is not None else args.title,
         date_text=date_text,
         page_numbers=args.page_numbers,
+        footer=args.footer,
+        footer_text=args.footer_text,
         red_headings=args.red_headings,
+        circle_headers=args.circle_headers,
         scan_effect=args.scan_effect,
         seed=args.seed,
         font_size_px=args.font_size,
@@ -113,14 +141,60 @@ def render_text_to_pdf(
     output_path: Path,
     config: RenderConfig,
     font_manager: Optional[FontManager] = None,
+    preview_png: Optional[Path] = None,
 ) -> Path:
-    """Parse Markdown text, render handwritten A4 pages, and write the PDF."""
+    """Parse Markdown text, render A4 pages with invisible searchable text layer, and write the PDF."""
     blocks = parse_markdown(text)
     renderer = HandwritingRenderer(config=config, font_manager=font_manager)
-    if renderer.used_cursive_fallback:
+    if renderer.body_rf.used_fallback and renderer.body_rf.slot is not None:
+        print(f"[fonts] {renderer.body_rf.fallback_reason}", file=sys.stderr)
+    elif renderer.used_cursive_fallback:
         print("[fonts] Dancing Script unavailable; using Kalam fallback.", file=sys.stderr)
-    pages = renderer.render_blocks(blocks)
-    return save_images_as_pdf(pages, output_path=output_path, title=config.title or output_path.stem)
+    pages, page_texts = renderer.render_blocks_with_text(blocks)
+    if preview_png is not None and pages:
+        png_dest = Path(preview_png).expanduser().resolve()
+        png_dest.parent.mkdir(parents=True, exist_ok=True)
+        pages[0].save(png_dest, format="PNG", optimize=True)
+        print(f"Saved page 1 preview -> {png_dest}")
+    return save_images_as_pdf(
+        pages,
+        output_path=output_path,
+        title=config.title or output_path.stem,
+        page_texts=page_texts,
+    )
+
+
+def batch_render_folder(
+    input_dir: Path,
+    out_dir: Path,
+    args: argparse.Namespace,
+    font_manager: Optional[FontManager] = None,
+) -> List[Path]:
+    """Render all supported ``.md``/``.markdown``/``.txt`` files in ``input_dir`` into ``out_dir``."""
+    src_dir = input_dir.expanduser().resolve()
+    if not src_dir.is_dir():
+        raise ValueError(f"Batch input directory not found: {src_dir}")
+    dest_dir = out_dir.expanduser().resolve()
+    dest_dir.mkdir(parents=True, exist_ok=True)
+
+    sources = sorted(
+        p for p in src_dir.iterdir()
+        if p.is_file() and p.suffix.lower() in SUPPORTED_EXTENSIONS and not p.name.startswith(".")
+    )
+    if not sources:
+        return []
+
+    fm = font_manager or FontManager(cache_dir=args.cache_dir, offline=args.offline, config_path=args.font_config)
+    rendered_pdfs: List[Path] = []
+    for src in sources:
+        content = src.read_text(encoding="utf-8")
+        title = args.title if args.title is not None else src.stem.replace("_", " ").replace("-", " ").title()
+        cfg = _build_render_config(args, title_override=title)
+        pdf_dest = dest_dir / f"{src.stem}.pdf"
+        saved = render_text_to_pdf(content, pdf_dest, cfg, font_manager=fm)
+        print(f"[batch] Rendered '{src.name}' -> '{saved}'")
+        rendered_pdfs.append(saved)
+    return rendered_pdfs
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
@@ -129,8 +203,20 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     args = parser.parse_args(argv)
 
     try:
+        if args.validate_font is not None:
+            font_path = args.validate_font.expanduser().resolve()
+            out_png = args.validate_out or (Path.cwd() / f"{font_path.stem}_validation.png")
+            report = validate_font_file(font_path, output_image=out_png)
+            print(report.format_text())
+            if report.passed and args.promote_slot:
+                promoted = promote_font_to_slot(font_path, args.promote_slot, config_path=args.font_config)
+                print(f"Promoted '{font_path.name}' -> slot '{args.promote_slot}' ({promoted})")
+            elif args.promote_slot and not report.passed:
+                print(f"Refusing to promote '{font_path.name}' into slot '{args.promote_slot}' because validation failed.", file=sys.stderr)
+            return 0 if report.passed else 1
+
         if args.download_fonts:
-            fm = FontManager(cache_dir=args.cache_dir, offline=args.offline)
+            fm = FontManager(cache_dir=args.cache_dir, offline=args.offline, config_path=args.font_config)
             results = fm.download_all()
             print(f"Font cache directory: {fm.cache_dir}")
             for name, status in results.items():
@@ -146,17 +232,36 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 output_path=out_path,
                 title="handwrite_studio A4 Print Calibration",
                 subject="Pre-ruled notebook alignment grid (print at 100% Actual Size)",
+                page_texts=["HANDWRITE STUDIO A4 PRINT CALIBRATION 100.0 mm scale check"],
             )
+            if args.preview_png is not None:
+                png_dest = args.preview_png.expanduser().resolve()
+                png_dest.parent.mkdir(parents=True, exist_ok=True)
+                page.save(png_dest, format="PNG", optimize=True)
             print(f"Saved print calibration sheet -> {saved}")
             return 0
 
+        if args.batch is not None:
+            dest_dir = args.output_dir or args.output or (args.batch / "build")
+            pdfs = batch_render_folder(args.batch, dest_dir, args)
+            if not pdfs:
+                print(f"Warning: No .md/.markdown/.txt files found in '{args.batch.expanduser().resolve()}'.", file=sys.stderr)
+                return 0
+            print(f"Batch complete: rendered {len(pdfs)} PDF(s) -> '{dest_dir.expanduser().resolve()}'")
+            return 0
+
         if args.watch is not None:
-            fm = FontManager(cache_dir=args.cache_dir, offline=args.offline)
-            # Pre-validate font availability before starting watcher loop.
-            fm.get_font_pair(preset=args.font, custom_font=args.custom_font)
+            fm = FontManager(cache_dir=args.cache_dir, offline=args.offline, config_path=args.font_config)
+            fm.resolve_element_slots(
+                mode=args.font_mode,
+                active_slot=args.font_slot,
+                preset=args.font,
+                custom_font=args.custom_font,
+            )
 
             watch_dir = args.watch.expanduser().resolve()
-            output_dir = args.output.expanduser().resolve() if args.output else watch_dir
+            chosen_out = args.output_dir or args.output or watch_dir
+            output_dir = chosen_out.expanduser().resolve()
 
             def handle_file(src_path: Path, pdf_target: Path) -> Path:
                 content = src_path.read_text(encoding="utf-8")
@@ -198,7 +303,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 return 2
             out_path = args.output or default_output_path("handwritten_clipboard")
             cfg = _build_render_config(args)
-            saved = render_text_to_pdf(content, out_path, cfg)
+            saved = render_text_to_pdf(content, out_path, cfg, preview_png=args.preview_png)
             print(f"Rendered clipboard notes -> {saved}")
             return 0
 
@@ -210,12 +315,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             content = input_path.read_text(encoding="utf-8")
             out_path = args.output or default_output_path(input_path.stem)
             cfg = _build_render_config(args)
-            saved = render_text_to_pdf(content, out_path, cfg)
+            saved = render_text_to_pdf(content, out_path, cfg, preview_png=args.preview_png)
             print(f"Rendered '{input_path}' -> {saved}")
             return 0
 
         parser.print_help()
-        print("\nError: Provide one of --input, --clipboard, --watch, --print-calibration, or --download-fonts.", file=sys.stderr)
+        print("\nError: Provide one of --input, --batch, --clipboard, --watch, --print-calibration, --download-fonts, or --validate-font.", file=sys.stderr)
         return 2
 
     except FontUnavailableError as exc:

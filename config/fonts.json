@@ -1,0 +1,46 @@
+{
+  "fonts_dir": "./fonts/custom",
+  "default_mode": "document",
+  "default_slot": "blend",
+  "slots": {
+    "blend": {
+      "file": "anant_neat_blend.ttf",
+      "display_name": "Anant Neat Blend",
+      "description": "Default prose and body handwriting font",
+      "fallback_preset": "neat",
+      "size_scale": 1.0,
+      "variable_weight": null
+    },
+    "playpen": {
+      "file": "PlaypenSans-Regular.ttf",
+      "display_name": "Playpen Sans",
+      "description": "Clean technical and code fallback font",
+      "fallback_preset": "playpen",
+      "size_scale": 0.86,
+      "variable_weight": 400
+    },
+    "cursive": {
+      "file": "user_cursive.ttf",
+      "display_name": "Cursive Slot",
+      "description": "Headings, blockquotes, and callouts",
+      "fallback_preset": "cursive",
+      "size_scale": 1.06,
+      "variable_weight": 450
+    },
+    "wildcard": {
+      "file": "wildcard.ttf",
+      "display_name": "Wildcard Slot",
+      "description": "Swappable 4th experimental handwriting slot",
+      "fallback_preset": "casual",
+      "size_scale": 1.12,
+      "variable_weight": 450
+    }
+  },
+  "element_map": {
+    "body": "blend",
+    "heading": "cursive",
+    "blockquote": "cursive",
+    "callout": "cursive",
+    "code": "playpen"
+  }
+}

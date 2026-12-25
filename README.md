@@ -1,192 +1,91 @@
 # handwrite_studio
 
-Offline-capable Python CLI agent that converts Markdown notes, clipboard text, or watched folders into realistic **300 DPI A4 handwritten PDFs** with glyph-level physics, ink presets, technical Markdown formatting, highlighter strokes, print calibration for pre-ruled notebooks, and optional flatbed scan realism.
+Offline-capable A4 handwritten PDF studio (`handwrite_studio.py`) with 4-slot font configuration, JSP/Java-safe Markdown parsing, multiply-blended mildliner highlighters, scan shader, searchable invisible PDF text layer, batch/watch modes, print calibration, and a local page-by-page preview UI (`preview_app.py`).
 
-Includes a zero-backend static demo & interactive CLI builder in [`docs/`](docs/index.html) ready for GitHub Pages.
-
----
-
-## Features
-
-- **Flexible inputs**: `--input <file.md|txt>`, `--clipboard` (`pyperclip`), or `--watch <folder>` (debounced `watchdog` observer that renders incoming notes and moves processed source files to `<folder>/processed/`).
-- **Deterministic realism**: `--seed <int>` guarantees identical baseline jitter (±1.5 px), glyph rotation (±1.2°), variable word spacing, subtle line drift, left-margin wave, and scan texture.
-- **Auto-cached fonts & custom TTF support**: Downloads and atomically caches fonts on first run into `~/.cache/handwrite_studio/fonts` (`HANDWRITE_STUDIO_FONT_DIR` override) for:
-  - `neat` — **Patrick Hand**
-  - `casual` — **Caveat**
-  - `cursive` — **Dancing Script** (with automatic **Kalam** fallback)
-  - `fast_notes` — **Indie Flower**
-  - `mono` — **Courier Prime** (falls back to system monospace or the active handwriting font offline)
-  - `--custom-font <path.ttf>` — any local `.ttf` / `.otf` file
-- **Ink presets & highlighter**:
-  - `blue_ballpoint`, `dark_gel`, `fountain_blue`, `pencil_graphite` with pressure/opacity variation and subtle grain/bleed.
-  - `==highlighted==` spans rendered behind ink using translucent hand-drawn `yellow` or `pink` marker strokes (`--highlighter`).
-- **Technical Markdown formatting**:
-  - `#` / `##` / `###` headings (scaled, optional `--red-headings` contrast, double/wavy/single hand-drawn underlines).
-  - `-` / `*` unordered bullets (hand-drawn dots, dashes, open circles, nested indentation) and numbered lists (hand-drawn circled numbers).
-  - Fenced code blocks (indented hand-sketched dashed box + monospace/neat fallback + language tab) and inline `` `code` ``.
-  - `> Note:` and `> Important:` callouts (left-margin hand-drawn bracket and margin star).
-  - Markdown pipe tables with alignments and slightly imperfect hand-drawn grid lines.
-- **A4 @ 300 DPI paper & calibration**:
-  - Presets: `ruled`, `margin_only`, `grid`, `dotted`, `plain`.
-  - Metadata header/footer: `--title`, `--date` (defaults to today), `--page-numbers` in a hand-drawn top-right box.
-  - `--print-calibration` — 1-page millimeter alignment sheet for printing onto pre-ruled notebooks.
-  - `--scan-effect` — subtle paper grain texture, warm lighting gradient, and slight flatbed skew (off by default).
-
----
-
-## Installation
-
-Requires Python 3.10+.
+## Install
 
 ```bash
-git clone https://github.com/arbaviskar02/handwrite_studio.git
-cd handwrite_studio
 python3 -m pip install -r requirements.txt
+python3 handwrite_studio.py --download-fonts   # Optional: pre-cache fallback fonts for offline use
 ```
 
-Optional — pre-cache all built-in fonts once for completely offline usage:
+## Quick Start
 
 ```bash
-python3 handwrite_studio.py --download-fonts
+# Single file (element mode routes body→blend, heading/quote→cursive, code→playpen)
+py handwrite_studio.py --input tests/sample_jsp_notes.md \
+  --font-slot blend --font-mode element --ink dark_gel --paper ruled \
+  --title "C-DAC JSP Notes" --page-numbers --footer --scan \
+  --output out/sample_jsp_notes.pdf --preview-png out/sample_jsp_page1.png
+
+# Batch render a folder (leaves source files untouched)
+py handwrite_studio.py --batch .\notes --out-dir .\build --ink dark_gel --paper ruled --footer
+
+# Watch a folder (auto-renders new/modified .md/.txt files, moves sources to processed/)
+py handwrite_studio.py --watch .\inbox --output-dir .\out --ink dark_gel --paper ruled
+
+# Local live page-by-page preview UI (http://127.0.0.1:8787)
+py preview_app.py --port 8787
+
+# Validate a custom font before promoting it into config/fonts.json
+py handwrite_studio.py --validate-font .\fonts\custom\anant_neat_blend.ttf --promote-slot blend
 ```
 
-If a font is not cached and you are offline (or pass `--offline`), `handwrite_studio.py` exits with an actionable error listing the cache path and how to supply `--custom-font`.
+## CLI Flags
 
----
+| Flag | Description |
+| :--- | :--- |
+| `--input <file>` / `--clipboard` | Render a `.md`/`.txt` file or clipboard text. |
+| `--batch <dir>` | Batch-render all `.md`/`.markdown`/`.txt` files in `<dir>` to `--out-dir`. |
+| `--watch <dir>` | Watch `<dir>` for new/modified files and archive processed sources to `<dir>/processed/`. |
+| `--output <file.pdf>` | Output PDF path (auto-timestamped if omitted). |
+| `--out-dir`, `--output-dir <dir>` | Output directory for `--batch` or `--watch`. |
+| `--preview-png <file.png>` | Also export page 1 as PNG. |
+| `--font-slot {blend,playpen,cursive,wildcard}` | Active slot from `config/fonts.json`. |
+| `--font-mode {document,element}` | Single slot globally (`document`) or role-based routing (`element`). |
+| `--font {neat,playpen,casual,cursive,fast_notes}` | Legacy preset selector; `--custom-font <ttf>` overrides directly. |
+| `--ink {dark_gel,blue_ballpoint,black_fine,red_margin,...}` | Ink instrument preset (also keeps `fountain_blue`, `pencil_graphite`). |
+| `--highlighter <preset>` | Default `==...==` marker (`yellow_pastel`, `green_mint`, `pink_soft`, `blue_sky`, `orange_warn`, `none`). |
+| `--paper {ruled,unruled,plain,margin_only,grid,dotted}` | A4 300 DPI sheet preset (`unruled` aliases `plain`). |
+| `--title <text>` / `--date <text>` | Header & footer metadata (`--date ""` hides date). |
+| `--page-numbers` / `--footer` / `--footer-text <text>` | Top-right `Pg X/Y` box and/or bottom footer (`Page X of Y`). |
+| `--red-headings` / `--circle-headers` | Crimson `#`/`##` headings and hand-circled H1 headers. |
+| `--scan`, `--scan-effect` | Fine grain, vignette, `0.2°–0.5°` skew, light contrast compression. |
+| `--seed <int>` / `--offline` | Reproducible jitter seed; disable network font downloads. |
+| `--print-calibration` | Generate 1-page A4 millimeter alignment grid (print at 100% scale). |
+| `--validate-font <ttf>` / `--validate-out <png>` / `--promote-slot <slot>` | Run cmap + `.notdef` + counter validation gate and optionally promote to slot. |
 
-## CLI Examples
+**Inline Markdown annotations**: `==highlight==`, `[hl:green]text[/hl]` (`yellow`/`green`/`pink`/`blue`/`orange`), `<u>underline</u>`, `__underline__`, `[circle]term[/circle]`, `①`–`⑧` lists, `>` callouts, pipe tables, and verbatim JSP/Java tags (`<jsp:useBean property="age" value="35" />`, `<%= myAge %>`).
 
-### Render a Markdown file
+## `config/fonts.json`
 
-```bash
-python3 handwrite_studio.py \
-  --input tests/sample_notes.md \
-  --output out/os_notes.pdf \
-  --font neat \
-  --ink blue_ballpoint \
-  --highlighter yellow \
-  --paper ruled \
-  --title "OS Study Notes" \
-  --page-numbers \
-  --red-headings \
-  --seed 42
+Maps 4 local slots under `./fonts/custom/` (with cached preset fallbacks when a custom `.ttf` is absent) plus `element_map` routing:
+
+```json
+{
+  "fonts_dir": "./fonts/custom",
+  "default_mode": "document",
+  "default_slot": "blend",
+  "slots": {
+    "blend": { "file": "anant_neat_blend.ttf", "fallback_preset": "neat" },
+    "playpen": { "file": "PlaypenSans-Regular.ttf", "fallback_preset": "playpen" },
+    "cursive": { "file": "user_cursive.ttf", "fallback_preset": "cursive" },
+    "wildcard": { "file": "wildcard.ttf", "fallback_preset": "casual" }
+  },
+  "element_map": {
+    "body": "blend",
+    "heading": "cursive",
+    "blockquote": "cursive",
+    "callout": "cursive",
+    "code": "playpen"
+  }
+}
 ```
 
-### Render from the clipboard
-
-```bash
-python3 handwrite_studio.py --clipboard --font casual --ink dark_gel --paper dotted --highlighter pink
-```
-
-*(On Linux, install `xclip` or `xsel` if clipboard access is unavailable in a headless session.)*
-
-### Watch a folder for incoming notes
-
-```bash
-python3 handwrite_studio.py --watch ./inbox --output ./pdfs --font fast_notes --ink fountain_blue --page-numbers
-```
-
-Dropping `.md`, `.markdown`, or `.txt` files into `./inbox` triggers a debounced render (default `0.8s`), saves PDFs to `./pdfs`, and archives the source files into `./inbox/processed/`.
-
-### Scanned-page effect
-
-```bash
-python3 handwrite_studio.py --input tests/sample_notes.md --paper ruled --ink pencil_graphite --scan-effect --seed 7
-```
-
-### Custom local font (fully offline)
-
-```bash
-python3 handwrite_studio.py --input notes.md --custom-font /path/to/MyHandwriting.ttf --offline
-```
-
-### Generate the print calibration sheet
-
-```bash
-python3 handwrite_studio.py --print-calibration --output calibration_a4.pdf
-```
-
----
-
-## Pre-Ruled Notebook Printing Workflow
-
-1. **Generate and print the calibration page**:
-   ```bash
-   python3 handwrite_studio.py --print-calibration --output calibration.pdf
-   ```
-   Print `calibration.pdf` at **100% / Actual Size** (disable *Fit to Page* / *Shrink to Fit*). Verify with a ruler that the crimson horizontal check bar measures **exactly 100.0 mm**.
-2. **Measure your notebook sheet**:
-   Hold the calibration print behind one blank pre-ruled sheet against a window or lamp. Note:
-   - `Y` (mm): distance from the top edge of the paper to the first body rule (`--first-line-mm`).
-   - `PITCH` (mm): spacing between consecutive lines — typically `7.0` (College), `8.0` (Medium / A4 notebook), or `9.0` (Wide) (`--line-height-mm`).
-   - `X` (mm): distance from the left edge to where text should begin (`--margin-left-mm`).
-3. **Render ink-only output matched to your sheet**:
-   ```bash
-   python3 handwrite_studio.py \
-     --input notes.md \
-     --paper plain \
-     --ink blue_ballpoint \
-     --first-line-mm 34.0 \
-     --line-height-mm 8.0 \
-     --margin-left-mm 28.0 \
-     --output ready_for_notebook.pdf
-   ```
-   *(Use `--paper margin_only` if your pre-ruled sheets do not already have a left margin rule.)*
-4. **Load & print at 100% Actual Size**:
-   Feed a test sheet top-edge first into the manual bypass tray, print page 1 to verify baseline alignment, then print the remaining pages.
-
----
-
-## Shell Aliases
-
-### Bash / Zsh (`~/.bashrc` or `~/.zshrc`)
-
-```bash
-alias hw='python3 /path/to/handwrite_studio/handwrite_studio.py'
-alias hwclip='python3 /path/to/handwrite_studio/handwrite_studio.py --clipboard --paper ruled --ink blue_ballpoint --page-numbers'
-alias hwwatch='python3 /path/to/handwrite_studio/handwrite_studio.py --watch ~/Notes/inbox --output ~/Notes/handwritten_pdfs'
-alias hwcal='python3 /path/to/handwrite_studio/handwrite_studio.py --print-calibration --output calibration_a4.pdf'
-```
-
-### PowerShell (`$PROFILE`)
-
-```powershell
-function hw { python "C:\path\to\handwrite_studio\handwrite_studio.py" @args }
-function hwclip { python "C:\path\to\handwrite_studio\handwrite_studio.py" --clipboard --paper ruled --ink blue_ballpoint --page-numbers @args }
-function hwwatch { python "C:\path\to\handwrite_studio\handwrite_studio.py" --watch "$HOME\Notes\inbox" --output "$HOME\Notes\handwritten_pdfs" @args }
-function hwcal { python "C:\path\to\handwrite_studio\handwrite_studio.py" --print-calibration --output calibration_a4.pdf }
-```
-
----
-
-## Project Structure
-
-```text
-handwrite_studio/
-├── handwrite_studio.py        # Main CLI entrypoint
-├── requirements.txt           # Exact runtime dependencies
-├── src/
-│   ├── fonts.py               # Auto-download, caching, variable weights, offline errors
-│   ├── md_parser.py           # Markdown technical block & inline span parser
-│   ├── paper.py               # A4 300 DPI presets, scan effect, calibration sheet
-│   ├── pdf_builder.py         # ReportLab A4 PDF assembler
-│   ├── physics.py             # Glyph jitter, rotation, drift, margin wave, ink & highlighter
-│   ├── renderer.py            # Multi-page layout and layered RGBA compositor
-│   └── watcher.py             # Debounced watchdog folder observer
-├── tests/
-│   ├── sample_notes.md        # Sample technical notes exercising all formatters
-│   └── test_handwrite_studio.py
-└── docs/                      # Zero-backend GitHub Pages demo & interactive CLI builder
-    ├── index.html
-    ├── styles.css
-    ├── app.js
-    └── assets/                # Authentic rendered previews from handwrite_studio.py
-```
-
----
-
-## Running Tests
+## Tests & Static Demo
 
 ```bash
 python3 -m unittest discover -s tests -v
 ```
+
+`tests/test_pdf_extraction_and_glyphs.py` verifies invisible PDF text extraction (`C-DAC`, JSP tags, header/footer `Page X of Y`), flags missing/corrupted glyphs on `tests/sample_cdac_jsp.md`, and tests `--batch --out-dir`. A zero-backend GitHub Pages demo lives in [`docs/`](docs/index.html).

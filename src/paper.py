@@ -10,6 +10,8 @@ from typing import Optional, Tuple
 
 from PIL import Image, ImageChops, ImageDraw, ImageFilter, ImageFont
 
+from .effects import apply_scan_shader
+
 DPI = 300
 A4_WIDTH_MM = 210.0
 A4_HEIGHT_MM = 297.0
@@ -18,6 +20,15 @@ A4_WIDTH_PX = 2480
 A4_HEIGHT_PX = 3508
 
 PAPER_PRESETS: Tuple[str, ...] = ("ruled", "margin_only", "grid", "dotted", "plain")
+PAPER_CHOICES: Tuple[str, ...] = ("ruled", "unruled", "plain", "margin_only", "grid", "dotted")
+
+
+def normalize_paper_preset(preset: str) -> str:
+    """Normalize paper preset aliases (``unruled`` -> ``plain``)."""
+    key = preset.strip().lower()
+    if key == "unruled":
+        return "plain"
+    return key
 
 
 def mm_to_px(mm: float) -> float:
@@ -86,9 +97,9 @@ class PaperLayout:
 
 def create_paper_page(layout: PaperLayout) -> Image.Image:
     """Render an A4 @ 300 DPI background sheet for the configured paper preset."""
-    preset = layout.preset
+    preset = normalize_paper_preset(layout.preset)
     if preset not in PAPER_PRESETS:
-        raise ValueError(f"Unknown paper preset '{preset}'. Choose from: {', '.join(PAPER_PRESETS)}.")
+        raise ValueError(f"Unknown paper preset '{layout.preset}'. Choose from: {', '.join(PAPER_CHOICES)}.")
 
     w, h = layout.width_px, layout.height_px
     if preset in ("plain", "margin_only"):
@@ -190,83 +201,8 @@ def create_paper_page(layout: PaperLayout) -> Image.Image:
 
 
 def apply_scan_effect(page: Image.Image, seed: Optional[int] = None) -> Image.Image:
-    """Apply subtle paper texture, warm lighting gradient, and slight flatbed skew."""
-    rng = random.Random(seed)
-    w, h = page.size
-    work = page.convert("RGB")
-
-    # 1. Subtle fine matte paper texture (100% deterministic from local RNG).
-    nw, nh = max(128, w // 4), max(128, h // 4)
-    raw_noise = rng.randbytes(nw * nh)
-    noise_small = Image.frombytes("L", (nw, nh), raw_noise)
-    noise_full = noise_small.resize((w, h), resample=Image.Resampling.BILINEAR)
-    # Normalize softly around ~247..255 so ink remains sharp and paper looks organic.
-    grain_l = noise_full.point(lambda p: max(240, min(255, int(249 + (p - 128) * 0.048))))
-    grain_rgb = Image.merge("RGB", (grain_l, grain_l, grain_l.point(lambda p: max(235, p - 2))))
-    work = ImageChops.multiply(work, grain_rgb)
-
-    # 2. Warm directional lighting gradient + gentle edge falloff.
-    gw, gh = 48, 68
-    light_small = Image.new("RGB", (gw, gh))
-    light_px = light_small.load()
-    corner_x = rng.uniform(0.18, 0.36)
-    corner_y = rng.uniform(0.12, 0.28)
-    for y in range(gh):
-        ny = y / (gh - 1)
-        for x in range(gw):
-            nx = x / (gw - 1)
-            dist = math.hypot((nx - corner_x) * 0.9, (ny - corner_y) * 0.85)
-            vignette = min(1.0, max(0.0, dist))
-            # Soft warm falloff toward far corner.
-            edge_x = abs(nx - 0.5) * 2.0
-            edge_y = abs(ny - 0.5) * 2.0
-            border_dim = max(0.0, max(edge_x, edge_y) - 0.72) * 0.16
-            shade = 1.0 - (vignette * 0.085) - border_dim
-            r = int(max(200, min(255, round(255 * shade))))
-            g = int(max(196, min(255, round(251 * (shade - 0.008 * vignette)))))
-            b = int(max(185, min(255, round(242 * (shade - 0.032 * vignette)))))
-            if light_px is not None:
-                light_px[x, y] = (r, g, b)
-    light_full = light_small.resize((w, h), resample=Image.Resampling.BICUBIC)
-    work = ImageChops.multiply(work, light_full)
-
-    # 3. Very gentle optical softness like a real 300 DPI flatbed scan.
-    work = work.filter(ImageFilter.GaussianBlur(radius=0.35))
-
-    # 4. Slight organic skew on a matte flatbed backdrop with subtle page shadow.
-    skew_deg = rng.choice([-1.0, 1.0]) * rng.uniform(0.35, 0.78)
-    backdrop_color = (224, 221, 214)
-    inset_w = int(round(w * 0.972))
-    inset_h = int(round(h * 0.972))
-    shrunk = work.resize((inset_w, inset_h), resample=Image.Resampling.BICUBIC)
-
-    canvas = Image.new("RGBA", (w, h), (*backdrop_color, 255))
-    paste_x = (w - inset_w) // 2
-    paste_y = (h - inset_h) // 2
-
-    # Soft shadow behind page.
-    shadow_mask = Image.new("L", (inset_w, inset_h), 95)
-    shadow_rot = shadow_mask.rotate(skew_deg, resample=Image.Resampling.BICUBIC, expand=True, fillcolor=0)
-    shadow_layer = Image.new("RGBA", (w, h), (0, 0, 0, 0))
-    sx = (w - shadow_rot.width) // 2 + 8
-    sy = (h - shadow_rot.height) // 2 + 12
-    shadow_patch = Image.new("RGBA", shadow_rot.size, (58, 54, 48, 0))
-    shadow_patch.putalpha(shadow_rot)
-    shadow_layer.alpha_composite(shadow_patch, dest=(sx, sy))
-    shadow_layer = shadow_layer.filter(ImageFilter.GaussianBlur(radius=14))
-    canvas = Image.alpha_composite(canvas, shadow_layer)
-
-    # Rotated scanned sheet.
-    page_rgba = shrunk.convert("RGBA")
-    # Crisp thin border edge to separate paper from flatbed background.
-    border_draw = ImageDraw.Draw(page_rgba)
-    border_draw.rectangle([0, 0, inset_w - 1, inset_h - 1], outline=(196, 192, 184, 220), width=2)
-    page_rot = page_rgba.rotate(skew_deg, resample=Image.Resampling.BICUBIC, expand=True, fillcolor=(0, 0, 0, 0))
-    px = (w - page_rot.width) // 2
-    py = (h - page_rot.height) // 2
-    canvas.alpha_composite(page_rot, dest=(px, py))
-
-    return canvas.convert("RGB")
+    """Backward-compatible wrapper delegating to ``src.effects.apply_scan_shader``."""
+    return apply_scan_shader(page, seed=seed)
 
 
 def _load_calibration_font(size: int, font_path: Optional[Path] = None, bold: bool = False) -> ImageFont.FreeTypeFont:

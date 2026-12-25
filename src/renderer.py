@@ -1,16 +1,28 @@
-"""Multi-page handwriting layout and rendering engine."""
+"""Multi-page handwriting layout and layered compositor engine."""
 
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
-from typing import List, Optional, Sequence, Tuple
+from typing import Dict, List, Optional, Sequence, Tuple
 
-from PIL import Image, ImageDraw, ImageFont
+from PIL import Image, ImageChops, ImageDraw, ImageFont
 
-from .fonts import FontManager, FontSpec
-from .md_parser import (
+from .effects import (
+    HIGHLIGHTER_PRESETS,
+    INK_PRESETS,
+    RED_HEADING_RGB,
+    RGBA,
+    RGB,
+    InkPreset,
+    apply_scan_shader,
+    resolve_highlighter_color,
+    resolve_highlighter_name,
+)
+from .fonts import FontManager, ResolvedFont
+from .paper import A4_HEIGHT_PX, PaperLayout, create_paper_page, mm_to_px, normalize_paper_preset
+from .parser import (
     Block,
     BulletItemBlock,
     CalloutBlock,
@@ -22,31 +34,28 @@ from .md_parser import (
     ParagraphBlock,
     TableBlock,
 )
-from .paper import PaperLayout, apply_scan_effect, create_paper_page
-from .physics import (
-    HIGHLIGHTER_PRESETS,
-    INK_PRESETS,
-    RED_HEADING_RGB,
-    RGBA,
-    RGB,
-    HandwritingPhysics,
-    InkPreset,
-)
+from .physics import HandwritingPhysics
 
 
 @dataclass(frozen=True)
 class RenderConfig:
-    """User-configurable options governing handwriting layout and appearance."""
+    """User-configurable options governing handwriting layout, fonts, and effects."""
 
     font_preset: str = "neat"
+    font_slot: Optional[str] = None
+    font_mode: str = "document"  # "document" | "element"
+    font_config: Optional[Path] = None
     custom_font: Optional[Path] = None
-    ink_preset: str = "blue_ballpoint"
-    highlighter: str = "yellow"
+    ink_preset: str = "dark_gel"
+    highlighter: str = "yellow_pastel"
     paper_preset: str = "ruled"
     title: Optional[str] = None
     date_text: Optional[str] = None
     page_numbers: bool = False
+    footer: bool = False
+    footer_text: Optional[str] = None
     red_headings: bool = False
+    circle_headers: bool = False
     scan_effect: bool = False
     seed: Optional[int] = None
     font_size_px: Optional[int] = None
@@ -57,7 +66,7 @@ class RenderConfig:
 
 @dataclass(frozen=True)
 class WordFragment:
-    """Atomic styled fragment within a word token (allows mid-word highlights/code)."""
+    """Atomic styled fragment within a word token (allows mid-word highlights/code/underlines)."""
 
     text: str
     span: InlineSpan
@@ -65,13 +74,15 @@ class WordFragment:
 
 @dataclass
 class PageCanvas:
-    """In-progress layered A4 page (paper base, highlighter overlay, ink overlay)."""
+    """In-progress layered A4 page (paper base, multiply highlight map, tint layer, ink overlay)."""
 
     base: Image.Image
-    highlighter: Image.Image
+    hl_multiply: Image.Image
+    tint: Image.Image
     ink: Image.Image
     line_index: int = 0
     cursor_y: float = 0.0
+    text_lines: List[str] = field(default_factory=list)
 
 
 class HandwritingRenderer:
@@ -82,14 +93,14 @@ class HandwritingRenderer:
         if config.ink_preset not in INK_PRESETS:
             valid = ", ".join(sorted(INK_PRESETS))
             raise ValueError(f"Unknown ink preset '{config.ink_preset}'. Choose from: {valid}.")
-        if config.highlighter not in HIGHLIGHTER_PRESETS:
-            valid = ", ".join(sorted(HIGHLIGHTER_PRESETS))
-            raise ValueError(f"Unknown highlighter preset '{config.highlighter}'. Choose from: {valid}.")
 
         self.ink: InkPreset = INK_PRESETS[config.ink_preset]
-        self.highlighter_color: Optional[RGBA] = HIGHLIGHTER_PRESETS[config.highlighter]
+        self.default_hl_name = resolve_highlighter_name(config.highlighter)
+        self.highlighter_color: Optional[RGBA] = HIGHLIGHTER_PRESETS.get(self.default_hl_name)
+
+        normalized_paper = normalize_paper_preset(config.paper_preset)
         self.layout = PaperLayout(
-            preset=config.paper_preset,
+            preset=normalized_paper,
             top_header_mm=config.layout.top_header_mm,
             first_line_mm=config.layout.first_line_mm,
             line_height_mm=config.layout.line_height_mm,
@@ -99,49 +110,69 @@ class HandwritingRenderer:
             bottom_margin_mm=config.layout.bottom_margin_mm,
         )
         self.physics = HandwritingPhysics(seed=config.seed)
-        self.font_manager = font_manager or FontManager(cache_dir=config.cache_dir, offline=config.offline)
+        self.font_manager = font_manager or FontManager(
+            cache_dir=config.cache_dir,
+            offline=config.offline,
+            config_path=config.font_config,
+        )
 
-        # Resolve handwriting and monospace font paths once.
-        self.hand_path, self.hand_spec, self.used_cursive_fallback = self.font_manager.get_font_pair(
+        # Resolve per-element or per-document fonts from the 4-slot config.
+        self.role_fonts: Dict[str, ResolvedFont] = self.font_manager.resolve_element_slots(
+            mode=config.font_mode,
+            active_slot=config.font_slot,
             preset=config.font_preset,
             custom_font=config.custom_font,
         )
-        self.mono_path, self.mono_spec = self.font_manager.resolve_mono_path(self.hand_path, self.hand_spec)
+        self.body_rf = self.role_fonts["body"]
+        self.heading_rf = self.role_fonts["heading"]
+        self.quote_rf = self.role_fonts["blockquote"]
+        self.code_rf = self.role_fonts["code"]
+        self.used_cursive_fallback = bool(
+            self.heading_rf.slot == "cursive" and self.heading_rf.used_fallback
+        )
 
-        base_px = config.font_size_px if config.font_size_px else int(round(self.layout.line_height_px * 0.62))
+        # Preserve backward-compatible attributes for callers inspecting font paths.
+        self.hand_path = self.body_rf.path
+        self.hand_spec = self.body_rf.spec
+        self.mono_path = self.code_rf.path
+        self.mono_spec = self.code_rf.spec
+
+        base_px = config.font_size_px if config.font_size_px else int(round(self.layout.line_height_px * 0.60))
         self.base_font_size = max(24, base_px)
 
-        self.body_font = self._load_hand_font(1.0)
-        self.h1_font = self._load_hand_font(1.42)
-        self.h2_font = self._load_hand_font(1.22)
-        self.h3_font = self._load_hand_font(1.08)
-        self.header_font = self._load_hand_font(1.08)
-        self.meta_font = self._load_hand_font(0.76)
-        self.small_font = self._load_hand_font(0.84)
+        self.body_font = self._load_role_font(self.body_rf, 1.0)
+        self.quote_font = self._load_role_font(self.quote_rf, 1.02 if self.quote_rf.slot == "cursive" else 1.0)
+        self.h1_font = self._load_role_font(self.heading_rf, 1.44)
+        self.h2_font = self._load_role_font(self.heading_rf, 1.24)
+        self.h3_font = self._load_role_font(self.heading_rf, 1.10)
+        self.header_font = self._load_role_font(self.heading_rf, 1.08)
+        self.meta_font = self._load_role_font(self.body_rf, 0.76)
+        self.small_font = self._load_role_font(self.body_rf, 0.84)
+
+        code_scale = self.code_rf.spec.size_scale
         self.mono_font = self.font_manager.load(
-            self.mono_path,
-            int(round(self.base_font_size * self.mono_spec.size_scale)),
-            variable_weight=self.mono_spec.variable_weight,
+            self.code_rf.path,
+            int(round(self.base_font_size * code_scale)),
+            variable_weight=self.code_rf.spec.variable_weight,
         )
         self.mono_label_font = self.font_manager.load(
-            self.mono_path,
-            int(round(self.base_font_size * self.mono_spec.size_scale * 0.72)),
-            variable_weight=self.mono_spec.variable_weight,
+            self.code_rf.path,
+            int(round(self.base_font_size * code_scale * 0.72)),
+            variable_weight=self.code_rf.spec.variable_weight,
         )
 
-        # Cache line metric helpers.
         self.space_w = self._measure_text("n n", self.body_font) - self._measure_text("nn", self.body_font)
         if self.space_w <= 2:
             self.space_w = self.base_font_size * 0.28
 
         self.pages: List[PageCanvas] = []
-        self._base_paper_template = create_paper_page(self.layout).convert("RGBA")
+        self._base_paper_template = create_paper_page(self.layout).convert("RGB")
 
-    def _load_hand_font(self, scale: float) -> ImageFont.FreeTypeFont:
+    def _load_role_font(self, rf: ResolvedFont, scale: float) -> ImageFont.FreeTypeFont:
         return self.font_manager.load(
-            self.hand_path,
-            int(round(self.base_font_size * scale * self.hand_spec.size_scale)),
-            variable_weight=self.hand_spec.variable_weight,
+            rf.path,
+            int(round(self.base_font_size * scale * rf.spec.size_scale)),
+            variable_weight=rf.spec.variable_weight,
         )
 
     def _measure_text(self, text: str, font: ImageFont.FreeTypeFont) -> float:
@@ -158,12 +189,20 @@ class HandwritingRenderer:
         a = self.ink.base_alpha if alpha is None else alpha
         return (rgb[0], rgb[1], rgb[2], max(0, min(255, a)))
 
+    def _span_hl_color(self, span: InlineSpan) -> Optional[RGBA]:
+        if not span.highlight:
+            return None
+        if span.highlight_color:
+            return resolve_highlighter_color(span.highlight_color)
+        return self.highlighter_color
+
     def _new_page(self) -> PageCanvas:
         self.physics.reset_page()
         w, h = self.layout.width_px, self.layout.height_px
         page = PageCanvas(
             base=self._base_paper_template.copy(),
-            highlighter=Image.new("RGBA", (w, h), (0, 0, 0, 0)),
+            hl_multiply=Image.new("RGB", (w, h), (255, 255, 255)),
+            tint=Image.new("RGBA", (w, h), (0, 0, 0, 0)),
             ink=Image.new("RGBA", (w, h), (0, 0, 0, 0)),
             line_index=0,
             cursor_y=self.layout.first_line_px,
@@ -188,7 +227,7 @@ class HandwritingRenderer:
         page.line_index += max(1, int(round(count)))
 
     def _draw_page_header(self, page: PageCanvas) -> None:
-        header_baseline = self.layout.header_line_px - 18.0
+        header_baseline = self.layout.header_line_px - 20.0
         reserve_right = 230.0 if self.config.page_numbers else 0.0
 
         if self.config.title and len(self.pages) == 0:
@@ -207,7 +246,6 @@ class HandwritingRenderer:
                 x_progress_width=max(400.0, self.layout.content_width_px),
             )
         elif self.config.title:
-            # Subtle running header on continuation pages.
             self._draw_styled_run(
                 page,
                 spans=[InlineSpan(text=self.config.title, italic=True)],
@@ -231,7 +269,7 @@ class HandwritingRenderer:
             )
 
     def _stamp_page_number(self, page: PageCanvas, page_num: int, total_pages: int) -> None:
-        header_baseline = self.layout.header_line_px - 18.0
+        header_baseline = self.layout.header_line_px - 20.0
         box_w = 186.0
         box_h = 68.0
         box_x1 = self.layout.right_px
@@ -257,8 +295,52 @@ class HandwritingRenderer:
             alpha_scale=0.92,
         )
 
+    def _stamp_page_footer(self, page: PageCanvas, page_num: int, total_pages: int) -> None:
+        footer_baseline = A4_HEIGHT_PX - mm_to_px(7.8)
+        rule_y = footer_baseline - self.meta_font.size * 0.95
+        ink_draw = ImageDraw.Draw(page.ink, "RGBA")
+        rule_col = self._ink_rgba(alpha=max(65, int(self.ink.base_alpha * 0.28)))
+        self.physics.draw_hand_line(ink_draw, self.layout.left_px, rule_y, self.layout.right_px, rule_y, rule_col, width=2, amplitude=0.6)
+
+        left_label = self.config.footer_text or self.config.title or ""
+        if left_label:
+            self._draw_styled_run(
+                page,
+                spans=[InlineSpan(text=left_label)],
+                start_x=self.layout.left_px,
+                baseline_y=footer_baseline,
+                font=self.meta_font,
+                alpha_scale=0.72,
+                disable_jitter=True,
+            )
+
+        if self.config.date_text:
+            dw = self._measure_text(self.config.date_text, self.meta_font)
+            cx = (self.layout.left_px + self.layout.right_px - dw) / 2.0
+            if not left_label or cx > self.layout.left_px + self._measure_text(left_label, self.meta_font) + 40.0:
+                self._draw_styled_run(
+                    page,
+                    spans=[InlineSpan(text=self.config.date_text)],
+                    start_x=cx,
+                    baseline_y=footer_baseline,
+                    font=self.meta_font,
+                    alpha_scale=0.68,
+                    disable_jitter=True,
+                )
+
+        page_label = f"Page {page_num} of {total_pages}"
+        pw = self._measure_text(page_label, self.meta_font)
+        self._draw_styled_run(
+            page,
+            spans=[InlineSpan(text=page_label)],
+            start_x=self.layout.right_px - pw,
+            baseline_y=footer_baseline,
+            font=self.meta_font,
+            alpha_scale=0.80,
+            disable_jitter=True,
+        )
+
     def _tokenize_words(self, spans: Sequence[InlineSpan]) -> List[List[WordFragment]]:
-        """Split inline spans into wrappable word/whitespace token units."""
         tokens: List[List[WordFragment]] = []
         current_word: List[WordFragment] = []
 
@@ -288,20 +370,16 @@ class HandwritingRenderer:
     def _fragment_font(self, frag_span: InlineSpan, base_font: ImageFont.FreeTypeFont) -> ImageFont.FreeTypeFont:
         if frag_span.code:
             scale = base_font.size / max(1, self.body_font.size)
-            code_size = int(round(self.base_font_size * self.mono_spec.size_scale * scale))
+            code_size = int(round(self.base_font_size * self.code_rf.spec.size_scale * scale))
             return self.font_manager.load(
-                self.mono_path,
+                self.code_rf.path,
                 code_size,
-                variable_weight=self.mono_spec.variable_weight,
+                variable_weight=self.code_rf.spec.variable_weight,
             )
         return base_font
 
     def _measure_token(self, token: Sequence[WordFragment], base_font: ImageFont.FreeTypeFont) -> float:
-        total = 0.0
-        for frag in token:
-            f = self._fragment_font(frag.span, base_font)
-            total += self._measure_text(frag.text, f)
-        return total
+        return sum(self._measure_text(frag.text, self._fragment_font(frag.span, base_font)) for frag in token)
 
     def _wrap_spans(
         self,
@@ -309,7 +387,6 @@ class HandwritingRenderer:
         max_width: float,
         base_font: ImageFont.FreeTypeFont,
     ) -> List[List[InlineSpan]]:
-        """Wrap inline spans into visual lines fitting within ``max_width``."""
         tokens = self._tokenize_words(spans)
         if not tokens:
             return [[]]
@@ -319,24 +396,29 @@ class HandwritingRenderer:
         current_w = 0.0
 
         def finalize_line() -> None:
-            # Trim trailing whitespace fragments cleanly.
             while current_line and current_line[-1].text.isspace():
                 current_line.pop()
             merged: List[InlineSpan] = []
             for frag in current_line:
-                if merged and merged[-1] == InlineSpan(
-                    text=merged[-1].text,
-                    bold=frag.span.bold,
-                    italic=frag.span.italic,
-                    highlight=frag.span.highlight,
-                    code=frag.span.code,
+                if merged and (
+                    merged[-1].bold == frag.span.bold
+                    and merged[-1].italic == frag.span.italic
+                    and merged[-1].highlight == frag.span.highlight
+                    and merged[-1].highlight_color == frag.span.highlight_color
+                    and merged[-1].underline == frag.span.underline
+                    and merged[-1].circled == frag.span.circled
+                    and merged[-1].code == frag.span.code
                 ):
+                    p = merged[-1]
                     merged[-1] = InlineSpan(
-                        text=merged[-1].text + frag.text,
-                        bold=frag.span.bold,
-                        italic=frag.span.italic,
-                        highlight=frag.span.highlight,
-                        code=frag.span.code,
+                        text=p.text + frag.text,
+                        bold=p.bold,
+                        italic=p.italic,
+                        highlight=p.highlight,
+                        highlight_color=p.highlight_color,
+                        underline=p.underline,
+                        circled=p.circled,
+                        code=p.code,
                     )
                 else:
                     merged.append(
@@ -345,6 +427,9 @@ class HandwritingRenderer:
                             bold=frag.span.bold,
                             italic=frag.span.italic,
                             highlight=frag.span.highlight,
+                            highlight_color=frag.span.highlight_color,
+                            underline=frag.span.underline,
+                            circled=frag.span.circled,
                             code=frag.span.code,
                         )
                     )
@@ -361,9 +446,7 @@ class HandwritingRenderer:
                 finalize_line()
                 current_w = 0.0
 
-            # Hard-break extraordinarily long single words (e.g., long URLs/identifiers).
             if not current_line and not is_space and tok_w > max_width:
-                chunk_text = ""
                 for frag in token:
                     f = self._fragment_font(frag.span, base_font)
                     for ch in frag.text:
@@ -371,9 +454,6 @@ class HandwritingRenderer:
                         if current_w + ch_w > max_width and current_line:
                             finalize_line()
                             current_w = 0.0
-                        if chunk_text:
-                            current_line.append(WordFragment(chunk_text, frag.span))
-                            chunk_text = ""
                         current_line.append(WordFragment(ch, frag.span))
                         current_w += ch_w
                 continue
@@ -396,66 +476,137 @@ class HandwritingRenderer:
         x_progress_width: Optional[float] = None,
         alpha_scale: float = 1.0,
         disable_jitter: bool = False,
+        code_mode: bool = False,
     ) -> float:
-        """Draw inline spans onto ``page.highlighter`` and ``page.ink``. Returns final X coordinate."""
         x = start_x
+        plain_line = "".join(s.text for s in spans)
+        if plain_line.strip():
+            page.text_lines.append(plain_line)
         line_phase = self.physics.new_line_phase()
+        line_slant = 0.0 if (disable_jitter or code_mode) else self.physics.new_line_slant_deg()
         progress_w = x_progress_width or self.layout.content_width_px
         char_idx = 0
 
-        # Track contiguous highlight segments so a single marker stroke spans adjacent highlighted words.
         hl_start_x: Optional[float] = None
+        hl_active_color: Optional[RGBA] = None
         hl_top_y = baseline_y - font.size * 0.78
-        hl_bot_y = baseline_y + font.size * 0.24
+        hl_bot_y = baseline_y + font.size * 0.25
 
         code_start_x: Optional[float] = None
-        hl_draw = ImageDraw.Draw(page.highlighter, "RGBA")
+        ul_start_x: Optional[float] = None
+        circle_start_x: Optional[float] = None
+
+        tint_draw = ImageDraw.Draw(page.tint, "RGBA")
+        ink_draw = ImageDraw.Draw(page.ink, "RGBA")
 
         def flush_highlight(end_x: float) -> None:
-            nonlocal hl_start_x
-            if hl_start_x is not None and self.highlighter_color is not None and end_x > hl_start_x + 2.0:
+            nonlocal hl_start_x, hl_active_color
+            if hl_start_x is not None and hl_active_color is not None and end_x > hl_start_x + 2.0:
                 self.physics.draw_highlighter_stroke(
-                    page.highlighter,
+                    page.hl_multiply,
                     hl_start_x,
                     hl_top_y,
                     end_x,
                     hl_bot_y,
-                    self.highlighter_color,
+                    hl_active_color,
                 )
             hl_start_x = None
+            hl_active_color = None
 
         def flush_code_bg(end_x: float) -> None:
             nonlocal code_start_x
             if code_start_x is not None and end_x > code_start_x + 2.0:
-                pad_x = 5.0
-                fill_col: RGBA = (224, 228, 236, 118)
-                hl_draw.rounded_rectangle(
-                    [code_start_x - pad_x, baseline_y - font.size * 0.76, end_x + pad_x, baseline_y + font.size * 0.22],
+                pad_x = 6.0
+                fill_col: RGBA = (224, 229, 238, 126)
+                tint_draw.rounded_rectangle(
+                    [code_start_x - pad_x, baseline_y - font.size * 0.78, end_x + pad_x, baseline_y + font.size * 0.28],
                     radius=5,
                     fill=fill_col,
                 )
                 code_start_x = None
 
+        def flush_underline(end_x: float) -> None:
+            nonlocal ul_start_x
+            if ul_start_x is not None and end_x > ul_start_x + 2.0:
+                ul_rgb = rgb_override if rgb_override is not None else self.ink.rgb
+                ul_col = (ul_rgb[0], ul_rgb[1], ul_rgb[2], min(236, self.ink.base_alpha))
+                # Drop wobbly underline below descenders cleanly.
+                ul_y = baseline_y + max(8.0, font.size * 0.24)
+                self.physics.draw_wobbly_underline(ink_draw, ul_start_x, end_x, ul_y, ul_col, width=3, amplitude=1.6)
+            ul_start_x = None
+
+        def flush_circle(end_x: float) -> float:
+            nonlocal circle_start_x
+            if circle_start_x is not None and end_x > circle_start_x + 2.0:
+                c_rgb = rgb_override if rgb_override is not None else RED_HEADING_RGB
+                c_col = (c_rgb[0], c_rgb[1], c_rgb[2], min(226, self.ink.base_alpha))
+                cx = (circle_start_x + end_x) / 2.0
+                cy = baseline_y - font.size * 0.28
+                rx = (end_x - circle_start_x) / 2.0 + 11.0
+                ry = font.size * 0.66
+                self.physics.draw_hand_circle(ink_draw, cx, cy, rx, ry, c_col, width=3)
+                end_x += 10.0
+            circle_start_x = None
+            return end_x
+
+        circled_inline_map = {"①": "1", "②": "2", "③": "3", "④": "4", "⑤": "5", "⑥": "6", "⑦": "7", "⑧": "8"}
+
         for span in spans:
             if not span.text:
                 continue
             cur_font = self._fragment_font(span, font)
-            span_start_x = x
+            span_hl = self._span_hl_color(span)
 
-            if span.highlight and hl_start_x is None:
-                hl_start_x = span_start_x
-            elif not span.highlight and hl_start_x is not None:
+            if span_hl is not None:
+                if hl_start_x is None:
+                    hl_start_x = x
+                    hl_active_color = span_hl
+                elif hl_active_color != span_hl:
+                    flush_highlight(x)
+                    hl_start_x = x
+                    hl_active_color = span_hl
+            elif hl_start_x is not None:
                 flush_highlight(x)
 
-            if span.code and code_start_x is None:
-                code_start_x = span_start_x
-            elif not span.code and code_start_x is not None:
+            if span.code and not code_mode:
+                if code_start_x is None:
+                    code_start_x = x
+            elif code_start_x is not None:
                 flush_code_bg(x)
 
+            if span.underline:
+                if ul_start_x is None:
+                    ul_start_x = x
+            elif ul_start_x is not None:
+                flush_underline(x)
+
+            if span.circled:
+                if circle_start_x is None:
+                    x += 10.0
+                    circle_start_x = x
+            elif circle_start_x is not None:
+                x = flush_circle(x)
+
+            span_is_code = code_mode or span.code
             for ch in span.text:
+                if ch in circled_inline_map:
+                    # Draw crisp hand-looped circled digits inline to avoid missing-glyph tofu boxes.
+                    digit = circled_inline_map[ch]
+                    r_circ = font.size * 0.42
+                    cx_c = x + r_circ + 4.0
+                    cy_c = baseline_y - font.size * 0.30
+                    c_col = self._ink_rgba(alpha=min(238, self.ink.base_alpha), rgb_override=rgb_override)
+                    self.physics.draw_hand_circle(ink_draw, cx_c, cy_c, r_circ, r_circ, c_col, width=2)
+                    d_font = self.font_manager.load(self.body_rf.path, max(18, int(round(font.size * 0.70))), variable_weight=self.body_rf.spec.variable_weight)
+                    dw = self._measure_text(digit, d_font)
+                    g_img, ax, ay = self.physics.render_glyph(digit, d_font, self.ink, 0.0, int(min(255, round(self.ink.base_alpha * alpha_scale))), rgb_override=rgb_override, bold=True)
+                    page.ink.alpha_composite(g_img, dest=(int(round(cx_c - dw / 2.0 - ax)), int(round(baseline_y - font.size * 0.06 - ay))))
+                    x += r_circ * 2.0 + 9.0
+                    char_idx += 1
+                    continue
                 adv = self._measure_text(ch, cur_font)
                 if ch == " ":
-                    gap = adv if (disable_jitter or span.code) else self.physics.word_gap(adv)
+                    gap = adv if (disable_jitter or span_is_code) else self.physics.word_gap(adv)
                     x += gap
                     char_idx += 1
                     continue
@@ -466,26 +617,24 @@ class HandwritingRenderer:
 
                 x_prog = (x - self.layout.left_px) / max(1.0, progress_w)
                 if disable_jitter:
-                    dx = 0.0
-                    dy = 0.0
-                    angle = 0.0
+                    dx = dy = angle = 0.0
                     alpha = int(min(255, round(self.ink.base_alpha * alpha_scale)))
-                elif span.code:
-                    tf = self.physics.glyph_transform(self.ink, char_idx, x_prog, line_phase, emphasize=span.bold)
-                    dx = tf.dx * 0.35
-                    dy = tf.dy * 0.35
-                    angle = tf.angle_deg * 0.35
-                    alpha = int(min(255, round(tf.alpha * alpha_scale)))
                 else:
-                    tf = self.physics.glyph_transform(self.ink, char_idx, x_prog, line_phase, emphasize=span.bold)
-                    dx = tf.dx
-                    dy = tf.dy
-                    angle = tf.angle_deg
+                    tf = self.physics.glyph_transform(
+                        self.ink,
+                        char_idx,
+                        x_prog,
+                        line_phase,
+                        emphasize=span.bold,
+                        line_slant_deg=line_slant,
+                        code_mode=span_is_code,
+                    )
+                    dx, dy, angle = tf.dx, tf.dy, tf.angle_deg
                     alpha = int(min(255, round(tf.alpha * alpha_scale)))
 
                 glyph_rgb = rgb_override
-                if span.code and glyph_rgb is None:
-                    glyph_rgb = (40, 52, 72)
+                if span.code and glyph_rgb is None and not code_mode:
+                    glyph_rgb = (36, 46, 66)
 
                 glyph_img, ax, ay = self.physics.render_glyph(
                     ch,
@@ -495,36 +644,38 @@ class HandwritingRenderer:
                     alpha=alpha,
                     rgb_override=glyph_rgb,
                     bold=span.bold,
-                    italic=span.italic and not span.code,
+                    italic=span.italic and not span_is_code,
                 )
                 dest_x = int(round(x + dx - ax))
                 dest_y = int(round(baseline_y + dy - ay))
                 page.ink.alpha_composite(glyph_img, dest=(dest_x, dest_y))
-                x += adv + (0.0 if disable_jitter or span.code else dx * 0.4)
+                x += adv + (0.0 if disable_jitter or span_is_code else dx * 0.4)
                 char_idx += 1
 
         flush_highlight(x)
         flush_code_bg(x)
+        flush_underline(x)
+        x = flush_circle(x)
         return x
 
     def _render_heading(self, block: HeadingBlock) -> None:
         lh = self.layout.line_height_px
         if block.level == 1:
             font = self.h1_font
-            extra_top = 0.28
-            extra_bottom = 0.55
+            extra_top = 0.30
+            extra_bottom = 0.62
             underline_kind = "double"
             rgb_override = RED_HEADING_RGB if self.config.red_headings else None
         elif block.level == 2:
             font = self.h2_font
-            extra_top = 0.22
-            extra_bottom = 0.38
+            extra_top = 0.24
+            extra_bottom = 0.42
             underline_kind = "wavy"
             rgb_override = RED_HEADING_RGB if self.config.red_headings else None
         else:
             font = self.h3_font
-            extra_top = 0.12
-            extra_bottom = 0.25
+            extra_top = 0.14
+            extra_bottom = 0.28
             underline_kind = "single"
             rgb_override = None
 
@@ -539,36 +690,45 @@ class HandwritingRenderer:
         ul_color = (ul_rgb[0], ul_rgb[1], ul_rgb[2], min(240, self.ink.base_alpha))
 
         for spans_line in wrapped:
-            # Headings sit bolded and slightly larger; keep bottom near a ruled baseline.
             baseline_y = page.cursor_y
-            start_x = self.layout.left_px + self.physics.line_left_offset(page.line_index) * 0.5
-            bold_spans = [
-                InlineSpan(s.text, bold=True, italic=s.italic, highlight=s.highlight, code=s.code)
+            start_x = self.layout.left_px + self.physics.line_left_offset(page.line_index) * 0.45
+            styled_spans = [
+                InlineSpan(
+                    s.text,
+                    bold=True,
+                    italic=s.italic,
+                    highlight=s.highlight,
+                    highlight_color=s.highlight_color,
+                    underline=False,  # Heading supplies its own double/wavy underline below descenders.
+                    circled=s.circled or (self.config.circle_headers and block.level == 1),
+                    code=s.code,
+                )
                 for s in spans_line
             ]
             end_x = self._draw_styled_run(
                 page,
-                bold_spans,
+                styled_spans,
                 start_x=start_x,
                 baseline_y=baseline_y,
                 font=font,
                 rgb_override=rgb_override,
             )
-            ul_y = baseline_y + 11.0
+            # Clear descenders cleanly before drawing heading underlines.
+            ul_y = baseline_y + max(13.0, font.size * 0.22)
             if underline_kind == "double":
                 self.physics.draw_double_underline(ink_draw, start_x - 2.0, end_x + 8.0, ul_y, ul_color, width=4, gap=8.0)
             elif underline_kind == "wavy":
                 self.physics.draw_wavy_underline(ink_draw, start_x - 2.0, end_x + 6.0, ul_y + 2.0, ul_color, width=3, wave_amp=3.4, wavelength=24.0)
             else:
                 self.physics.draw_hand_line(ink_draw, start_x, ul_y, end_x + 4.0, ul_y, ul_color, width=2, amplitude=1.1)
-            self._advance_lines(page, 1.15 if block.level == 1 else 1.0)
+            self._advance_lines(page, 1.22 if block.level == 1 else 1.05)
 
         self._advance_lines(page, extra_bottom)
 
     def _render_paragraph(self, block: ParagraphBlock) -> None:
         wrapped = self._wrap_spans(block.spans, self.layout.content_width_px, self.body_font)
-        for idx, line_spans in enumerate(wrapped):
-            page = self._ensure_space(self.layout.line_height_px * 0.4)
+        for line_spans in wrapped:
+            page = self._ensure_space(self.layout.line_height_px * 0.45)
             start_x = self.layout.left_px + self.physics.line_left_offset(page.line_index)
             self._draw_styled_run(page, line_spans, start_x=start_x, baseline_y=page.cursor_y, font=self.body_font)
             self._advance_lines(page, 1.0)
@@ -582,7 +742,7 @@ class HandwritingRenderer:
         wrapped = self._wrap_spans(block.spans, max_w, self.body_font)
 
         for idx, line_spans in enumerate(wrapped):
-            page = self._ensure_space(self.layout.line_height_px * 0.4)
+            page = self._ensure_space(self.layout.line_height_px * 0.45)
             wave = self.physics.line_left_offset(page.line_index)
             line_x = text_x_base + wave
             if idx == 0:
@@ -595,20 +755,19 @@ class HandwritingRenderer:
                 elif block.marker == "circle":
                     self.physics.draw_hand_circle(ink_draw, mx, my, 7.5, 7.0, marker_col, width=3)
                 else:
-                    # Filled organic dot.
                     r = 6.2
                     ink_draw.ellipse([mx - r, my - r, mx + r, my + r], fill=marker_col)
             self._draw_styled_run(page, line_spans, start_x=line_x, baseline_y=page.cursor_y, font=self.body_font)
             self._advance_lines(page, 1.0)
 
     def _render_numbered_item(self, block: NumberedItemBlock) -> None:
-        indent_px = 68.0 + block.indent * 52.0
+        indent_px = 70.0 + block.indent * 52.0
         text_x_base = self.layout.left_px + indent_px
         max_w = max(200.0, self.layout.right_px - text_x_base)
         wrapped = self._wrap_spans(block.spans, max_w, self.body_font)
 
         for idx, line_spans in enumerate(wrapped):
-            page = self._ensure_space(self.layout.line_height_px * 0.4)
+            page = self._ensure_space(self.layout.line_height_px * 0.45)
             wave = self.physics.line_left_offset(page.line_index)
             line_x = text_x_base + wave
             if idx == 0:
@@ -616,25 +775,35 @@ class HandwritingRenderer:
                 num_str = str(block.number)
                 cx = line_x - 36.0
                 cy = page.cursor_y - self.body_font.size * 0.30
-                rx = 21.0 if len(num_str) <= 1 else 26.0
-                ry = 21.0
-                circle_col = self._ink_rgba(alpha=min(235, self.ink.base_alpha))
-                self.physics.draw_hand_circle(ink_draw, cx, cy, rx, ry, circle_col, width=3)
-                nw = self._measure_text(num_str, self.small_font)
-                self._draw_styled_run(
-                    page,
-                    [InlineSpan(text=num_str, bold=True)],
-                    start_x=cx - nw / 2.0,
-                    baseline_y=page.cursor_y - 2.0,
-                    font=self.small_font,
-                )
+                if block.circled or 1 <= block.number <= 8:
+                    rx = 21.5 if len(num_str) <= 1 else 26.5
+                    ry = 21.5
+                    circle_col = self._ink_rgba(alpha=min(238, self.ink.base_alpha))
+                    self.physics.draw_hand_circle(ink_draw, cx, cy, rx, ry, circle_col, width=3)
+                    nw = self._measure_text(num_str, self.small_font)
+                    self._draw_styled_run(
+                        page,
+                        [InlineSpan(text=num_str, bold=True)],
+                        start_x=cx - nw / 2.0,
+                        baseline_y=page.cursor_y - 2.0,
+                        font=self.small_font,
+                    )
+                else:
+                    label = f"{num_str}."
+                    nw = self._measure_text(label, self.body_font)
+                    self._draw_styled_run(
+                        page,
+                        [InlineSpan(text=label, bold=True)],
+                        start_x=line_x - nw - 14.0,
+                        baseline_y=page.cursor_y,
+                        font=self.body_font,
+                    )
             self._draw_styled_run(page, line_spans, start_x=line_x, baseline_y=page.cursor_y, font=self.body_font)
             self._advance_lines(page, 1.0)
 
     def _wrap_code_lines(self, code: str, max_chars: int) -> List[str]:
         out: List[str] = []
-        raw_lines = code.split("\n")
-        for raw in raw_lines:
+        for raw in code.split("\n"):
             expanded = raw.expandtabs(4)
             if len(expanded) <= max_chars:
                 out.append(expanded)
@@ -642,28 +811,26 @@ class HandwritingRenderer:
             lead_spaces = len(expanded) - len(expanded.lstrip(" "))
             prefix = " " * min(lead_spaces + 2, max(0, max_chars // 3))
             cur = expanded
-            first = True
             while len(cur) > max_chars:
                 split_at = cur.rfind(" ", 0, max_chars)
                 if split_at <= lead_spaces:
                     split_at = max_chars
                 out.append(cur[:split_at])
                 cur = prefix + cur[split_at:].lstrip(" ")
-                first = False
-                if not first and len(out) > 200:
-                    break
             if cur:
                 out.append(cur)
         return out or [""]
 
     def _render_code_block(self, block: CodeBlock) -> None:
         lh = self.layout.line_height_px
-        code_step = lh * 0.72
-        indent_x = self.layout.left_px + 34.0
+        # Extra vertical step & bottom padding ensures descenders never touch the dashed frame.
+        code_step = max(lh * 0.78, self.mono_font.size * 1.48)
+        indent_x = self.layout.left_px + 30.0
         box_x0 = indent_x
         box_x1 = self.layout.right_px - 18.0
-        pad_x = 28.0
-        pad_y = 24.0
+        pad_x = 30.0
+        pad_top = 30.0
+        pad_bottom = 34.0
         inner_w = max(200.0, (box_x1 - box_x0) - pad_x * 2)
 
         char_w = max(8.0, self._measure_text("M", self.mono_font))
@@ -675,21 +842,20 @@ class HandwritingRenderer:
         while remaining:
             page = self._current_page()
             avail_h = self.layout.bottom_px - page.cursor_y
-            max_rows_here = int((avail_h - pad_y * 2 - 20.0) // code_step)
+            max_rows_here = int((avail_h - pad_top - pad_bottom - 16.0) // code_step)
             if max_rows_here < 2 and page.line_index > 0:
                 page = self._new_page()
                 avail_h = self.layout.bottom_px - page.cursor_y
-                max_rows_here = max(2, int((avail_h - pad_y * 2 - 20.0) // code_step))
+                max_rows_here = max(2, int((avail_h - pad_top - pad_bottom - 16.0) // code_step))
 
             chunk_rows = remaining[: max(1, max_rows_here)]
             remaining = remaining[len(chunk_rows) :]
 
-            box_y0 = page.cursor_y - lh * 0.42
-            box_y1 = box_y0 + pad_y * 2 + len(chunk_rows) * code_step
+            box_y0 = page.cursor_y - lh * 0.40
+            box_y1 = box_y0 + pad_top + pad_bottom + len(chunk_rows) * code_step
 
-            # Draw faint code paper fill + dashed hand-sketched frame.
-            bg_draw = ImageDraw.Draw(page.highlighter, "RGBA")
-            bg_draw.rounded_rectangle([box_x0, box_y0, box_x1, box_y1], radius=8, fill=(238, 241, 246, 132))
+            tint_draw = ImageDraw.Draw(page.tint, "RGBA")
+            tint_draw.rounded_rectangle([box_x0, box_y0, box_x1, box_y1], radius=8, fill=(238, 241, 246, 132))
             ink_draw = ImageDraw.Draw(page.ink, "RGBA")
             border_col = self._ink_rgba(alpha=min(210, self.ink.base_alpha - 20), rgb_override=(52, 66, 92))
             self.physics.draw_hand_box(
@@ -704,7 +870,6 @@ class HandwritingRenderer:
                 amplitude=1.0,
             )
 
-            # Optional small language tag cleanly interrupting the top-left border.
             if first_chunk and block.language:
                 tag_text = f" {block.language} "
                 tw = self._measure_text(tag_text, self.mono_label_font)
@@ -712,20 +877,21 @@ class HandwritingRenderer:
                 ty0 = box_y0 - 15.0
                 paper_bg = self._base_paper_template.getpixel((int(box_x0 + 30), int(max(0, box_y0 - 20))))
                 pill_rgb = paper_bg[:3]
-                ink_draw.rectangle([tx0, ty0, tx0 + tw + 6, ty0 + 30], fill=(pill_rgb[0], pill_rgb[1], pill_rgb[2], 250))
+                ink_draw.rectangle([tx0, ty0, tx0 + tw + 6, ty0 + 32], fill=(pill_rgb[0], pill_rgb[1], pill_rgb[2], 252))
                 self._draw_styled_run(
                     page,
                     [InlineSpan(text=tag_text, code=True)],
                     start_x=tx0 + 2,
-                    baseline_y=box_y0 + 7.0,
+                    baseline_y=box_y0 + 8.0,
                     font=self.mono_label_font,
                     rgb_override=(64, 78, 108),
                     alpha_scale=0.95,
                     disable_jitter=True,
+                    code_mode=True,
                 )
             first_chunk = False
 
-            cur_y = box_y0 + pad_y + self.mono_font.size * 0.92
+            cur_y = box_y0 + pad_top + self.mono_font.size * 0.90
             for code_line in chunk_rows:
                 self._draw_styled_run(
                     page,
@@ -733,12 +899,12 @@ class HandwritingRenderer:
                     start_x=box_x0 + pad_x,
                     baseline_y=cur_y,
                     font=self.mono_font,
-                    rgb_override=(34, 42, 58),
+                    rgb_override=(28, 36, 52),
                     x_progress_width=inner_w,
+                    code_mode=True,
                 )
                 cur_y += code_step
 
-            # Snap cursor back cleanly onto the next page baseline below the box.
             next_line_idx = max(page.line_index + 1, int(math.ceil((box_y1 + lh * 0.35 - self.layout.first_line_px) / lh)))
             page.line_index = next_line_idx
             page.cursor_y = self.layout.first_line_px + next_line_idx * lh
@@ -750,14 +916,14 @@ class HandwritingRenderer:
         bracket_x = self.layout.left_px + 28.0
         text_x = bracket_x + 34.0
         max_w = max(220.0, self.layout.right_px - text_x - 10.0)
+        q_font = self.quote_font
 
         all_lines: List[Tuple[List[InlineSpan], bool]] = []
         for p_idx, para in enumerate(block.paragraphs):
             spans = list(para)
             if p_idx == 0 and block.label:
                 spans = [InlineSpan(text=f"{block.label} ", bold=True)] + spans
-            wrapped = self._wrap_spans(spans, max_w, self.body_font)
-            for l_spans in wrapped:
+            for l_spans in self._wrap_spans(spans, max_w, q_font):
                 all_lines.append((l_spans, False))
             if p_idx + 1 < len(block.paragraphs):
                 all_lines.append(([], True))
@@ -766,12 +932,10 @@ class HandwritingRenderer:
 
         total_h = max(1, len(all_lines)) * lh
         page = self._ensure_space(min(total_h, lh * 3.0))
-        start_y = page.cursor_y
-        start_line_y = start_y - self.body_font.size * 0.72
+        start_line_y = page.cursor_y - q_font.size * 0.72
         accent_rgb = RED_HEADING_RGB if block.kind in ("important", "warning", "caution") else self.ink.rgb
         accent_col = (accent_rgb[0], accent_rgb[1], accent_rgb[2], min(240, self.ink.base_alpha))
 
-        # Draw star icon in the left margin for Important/Warning callouts.
         def draw_margin_decoration(target_page: PageCanvas, y0: float, y1: float, draw_star: bool) -> None:
             ink_draw = ImageDraw.Draw(target_page.ink, "RGBA")
             self.physics.draw_hand_bracket(ink_draw, bracket_x, y0, y1, color=accent_col, width=4, lip=14.0)
@@ -787,17 +951,16 @@ class HandwritingRenderer:
 
         for line_spans, is_gap in all_lines:
             if active_page.cursor_y > self.layout.bottom_px and active_page.line_index > 0:
-                draw_margin_decoration(active_page, chunk_start_y, active_page.cursor_y - lh * 0.72, is_important and not drew_star)
+                draw_margin_decoration(active_page, chunk_start_y, active_page.cursor_y - lh * 0.70, is_important and not drew_star)
                 drew_star = True
                 active_page = self._new_page()
-                chunk_start_y = active_page.cursor_y - self.body_font.size * 0.72
+                chunk_start_y = active_page.cursor_y - q_font.size * 0.72
 
             if is_gap:
                 self._advance_lines(active_page, 0.5)
                 continue
 
             wave = self.physics.line_left_offset(active_page.line_index) * 0.45
-            # Tint the callout label slightly crimson when Important/Warning.
             if is_important and line_spans and block.label and line_spans[0].text.startswith(block.label):
                 label_len = len(block.label)
                 head_text = line_spans[0].text[:label_len]
@@ -807,30 +970,18 @@ class HandwritingRenderer:
                     [InlineSpan(text=head_text, bold=True)],
                     start_x=text_x + wave,
                     baseline_y=active_page.cursor_y,
-                    font=self.body_font,
+                    font=q_font,
                     rgb_override=RED_HEADING_RGB,
                 )
                 rem_spans = ([InlineSpan(text=tail_text, bold=line_spans[0].bold)] if tail_text else []) + list(line_spans[1:])
-                self._draw_styled_run(
-                    active_page,
-                    rem_spans,
-                    start_x=end_x,
-                    baseline_y=active_page.cursor_y,
-                    font=self.body_font,
-                )
+                self._draw_styled_run(active_page, rem_spans, start_x=end_x, baseline_y=active_page.cursor_y, font=q_font)
             else:
-                self._draw_styled_run(
-                    active_page,
-                    line_spans,
-                    start_x=text_x + wave,
-                    baseline_y=active_page.cursor_y,
-                    font=self.body_font,
-                )
+                self._draw_styled_run(active_page, line_spans, start_x=text_x + wave, baseline_y=active_page.cursor_y, font=q_font)
             self._advance_lines(active_page, 1.0)
 
-        end_line_y = active_page.cursor_y - lh + self.body_font.size * 0.25
-        draw_margin_decoration(active_page, chunk_start_y, max(chunk_start_y + 38.0, end_line_y), is_important and not drew_star)
-        self._advance_lines(active_page, 0.35)
+        end_line_y = active_page.cursor_y - lh + q_font.size * 0.30
+        draw_margin_decoration(active_page, chunk_start_y, max(chunk_start_y + 42.0, end_line_y), is_important and not drew_star)
+        self._advance_lines(active_page, 0.38)
 
     def _compute_table_col_widths(self, table: TableBlock, total_w: float) -> List[float]:
         col_count = len(table.headers)
@@ -839,10 +990,10 @@ class HandwritingRenderer:
         cell_font = self.small_font
         weights: List[float] = []
         for c in range(col_count):
-            max_len = self._measure_text("".join(s.text for s in table.headers[c]), cell_font) + 46.0
+            max_len = self._measure_text("".join(s.text for s in table.headers[c]), cell_font) + 48.0
             for row in table.rows:
                 if c < len(row):
-                    w = self._measure_text("".join(s.text for s in row[c]), cell_font) + 46.0
+                    w = self._measure_text("".join(s.text for s in row[c]), cell_font) + 48.0
                     max_len = max(max_len, w)
             weights.append(max(120.0, min(max_len, total_w * 0.55)))
 
@@ -850,7 +1001,6 @@ class HandwritingRenderer:
         if s <= 0:
             return [total_w / col_count] * col_count
         scaled = [total_w * (w / s) for w in weights]
-        # Ensure every column keeps a readable minimum width.
         min_w = min(130.0, total_w / col_count)
         scaled = [max(min_w, w) for w in scaled]
         fix_s = sum(scaled)
@@ -866,28 +1016,41 @@ class HandwritingRenderer:
         is_header: bool,
     ) -> float:
         cell_font = self.small_font
-        row_step = self.layout.line_height_px * 0.72
+        row_step = max(self.layout.line_height_px * 0.76, cell_font.size * 1.45)
         pad_x = 18.0
-        pad_y = 14.0
+        pad_top = 15.0
+        pad_bottom = 20.0  # Generous descender clearance above bottom cell border.
 
         wrapped_cells: List[List[List[InlineSpan]]] = []
         max_lines = 1
         for c, w in enumerate(col_widths):
             spans = cells[c] if c < len(cells) else []
             if is_header:
-                spans = [InlineSpan(s.text, bold=True, italic=s.italic, highlight=s.highlight, code=s.code) for s in spans]
+                spans = [
+                    InlineSpan(
+                        s.text,
+                        bold=True,
+                        italic=s.italic,
+                        highlight=s.highlight,
+                        highlight_color=s.highlight_color,
+                        underline=s.underline,
+                        circled=s.circled,
+                        code=s.code,
+                    )
+                    for s in spans
+                ]
             lines = self._wrap_spans(spans, max(40.0, w - pad_x * 2), cell_font)
             wrapped_cells.append(lines)
             max_lines = max(max_lines, len(lines))
 
-        row_h = pad_y * 2 + max_lines * row_step
+        row_h = pad_top + pad_bottom + max_lines * row_step
         x0 = self.layout.left_px + 8.0
         x1 = x0 + sum(col_widths)
         y_bot = y_top + row_h
 
         if is_header:
-            hl_draw = ImageDraw.Draw(page.highlighter, "RGBA")
-            hl_draw.rectangle([x0, y_top, x1, y_bot], fill=(230, 236, 246, 138))
+            tint_draw = ImageDraw.Draw(page.tint, "RGBA")
+            tint_draw.rectangle([x0, y_top, x1, y_bot], fill=(230, 236, 246, 140))
 
         ink_draw = ImageDraw.Draw(page.ink, "RGBA")
         grid_col = self._ink_rgba(alpha=min(220, self.ink.base_alpha - 12))
@@ -898,26 +1061,16 @@ class HandwritingRenderer:
             self.physics.draw_hand_line(ink_draw, cx, y_top, cx, y_bot, grid_col, width=2, amplitude=0.8)
             align = alignments[c] if c < len(alignments) else "left"
             lines = wrapped_cells[c]
-            text_y = y_top + pad_y + cell_font.size * 0.85
+            text_y = y_top + pad_top + cell_font.size * 0.85
             for line_spans in lines:
-                lw = sum(
-                    self._measure_text(s.text, self._fragment_font(s, cell_font))
-                    for s in line_spans
-                )
+                lw = sum(self._measure_text(s.text, self._fragment_font(s, cell_font)) for s in line_spans)
                 if align == "center":
                     tx = cx + max(pad_x, (w - lw) / 2.0)
                 elif align == "right":
                     tx = cx + max(pad_x, w - pad_x - lw)
                 else:
                     tx = cx + pad_x
-                self._draw_styled_run(
-                    page,
-                    line_spans,
-                    start_x=tx,
-                    baseline_y=text_y,
-                    font=cell_font,
-                    x_progress_width=max(100.0, w),
-                )
+                self._draw_styled_run(page, line_spans, start_x=tx, baseline_y=text_y, font=cell_font, x_progress_width=max(100.0, w))
                 text_y += row_step
             cx += w
         self.physics.draw_hand_line(ink_draw, x1, y_top, x1, y_bot, grid_col, width=2, amplitude=0.8)
@@ -931,8 +1084,7 @@ class HandwritingRenderer:
         x0 = self.layout.left_px + 8.0
         x1 = x0 + sum(col_widths)
         lh = self.layout.line_height_px
-        est_header_h = lh * 1.1
-        page = self._ensure_space(est_header_h * 2.1)
+        page = self._ensure_space(lh * 2.2)
 
         def start_table_on_page(p: PageCanvas) -> float:
             y_top = p.cursor_y - lh * 0.45
@@ -943,8 +1095,7 @@ class HandwritingRenderer:
 
         y_cur = start_table_on_page(page)
         for row in block.rows:
-            est_row_h = lh * 0.95
-            if y_cur + est_row_h > self.layout.bottom_px and page.line_index > 0:
+            if y_cur + lh * 0.98 > self.layout.bottom_px and page.line_index > 0:
                 page = self._new_page()
                 y_cur = start_table_on_page(page)
             y_cur = self._draw_table_row(page, y_cur, col_widths, block.alignments, row, is_header=False)
@@ -961,8 +1112,8 @@ class HandwritingRenderer:
         self.physics.draw_hand_line(ink_draw, self.layout.left_px + 24, y, self.layout.right_px - 24, y, col, width=2, amplitude=1.4)
         self._advance_lines(page, 0.75)
 
-    def render_blocks(self, blocks: Sequence[Block]) -> List[Image.Image]:
-        """Render parsed Markdown blocks into finished A4 @ 300 DPI RGB Images."""
+    def render_blocks_with_text(self, blocks: Sequence[Block]) -> Tuple[List[Image.Image], List[str]]:
+        """Render parsed Markdown blocks and return ``(page_images, per_page_plain_texts)``."""
         self.pages = []
         self._new_page()
 
@@ -986,14 +1137,26 @@ class HandwritingRenderer:
 
         total_pages = len(self.pages)
         rendered: List[Image.Image] = []
+        page_texts: List[str] = []
         for idx, page in enumerate(self.pages, start=1):
             if self.config.page_numbers:
                 self._stamp_page_number(page, idx, total_pages)
-            combined = Image.alpha_composite(page.base, page.highlighter)
-            combined = Image.alpha_composite(combined, page.ink).convert("RGB")
+            if self.config.footer:
+                self._stamp_page_footer(page, idx, total_pages)
+            page_texts.append("\n".join(page.text_lines))
+            # Multiply-blend mildliner highlighters directly over paper rulings before ink.
+            base_with_hl = ImageChops.multiply(page.base, page.hl_multiply).convert("RGBA")
+            composited = Image.alpha_composite(base_with_hl, page.tint)
+            composited = Image.alpha_composite(composited, page.ink).convert("RGB")
             if self.config.scan_effect:
                 page_seed = (self.config.seed + idx * 997) if self.config.seed is not None else None
-                combined = apply_scan_effect(combined, seed=page_seed)
-            rendered.append(combined)
+                composited = apply_scan_shader(composited, seed=page_seed)
+            rendered.append(composited)
 
-        return rendered
+        self.page_texts = page_texts
+        return rendered, page_texts
+
+    def render_blocks(self, blocks: Sequence[Block]) -> List[Image.Image]:
+        """Render parsed Markdown blocks into finished A4 @ 300 DPI RGB Images."""
+        images, _ = self.render_blocks_with_text(blocks)
+        return images

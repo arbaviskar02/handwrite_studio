@@ -2,6 +2,7 @@ __pycache__/
 *.py[cod]
 *$py.class
 .pytest_cache/
+.cache/
 .venv/
 venv/
 *.egg-info/
@@ -9,12 +10,17 @@ dist/
 build/
 .DS_Store
 
-# Generated temporary outputs (keep docs/assets tracked)
+# Generated temporary outputs and scratch previews (keep docs/assets tracked)
+/build/
+/out/
 /output/
+/inbox/
 /watch_inbox/
+/scratch/
 handwritten_*.pdf
 print_calibration_*.pdf
 sample_notes_*.pdf
+*_validation.png
+*.scratch.png
 *.tmp
-
 *.pdf
