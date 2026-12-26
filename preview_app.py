@@ -7,6 +7,7 @@ import argparse
 import base64
 import io
 import json
+import sys
 import threading
 import uuid
 from datetime import date
@@ -54,6 +55,18 @@ Study guide covering ==demand-scoped beans== and [hl:green]clean scriptlet synta
 """
 
 
+def _active_python_executable() -> str:
+    """Return a clean user-facing executable name matching the current Python runtime."""
+    exe = Path(sys.executable).name.lower()
+    if exe.startswith("python3"):
+        return "python3"
+    if exe in ("py", "py.exe"):
+        return "py"
+    if exe.startswith("python"):
+        return "python"
+    return exe or "python3"
+
+
 def extract_cli_schema(font_config: Optional[Path] = None, offline: bool = False) -> Dict[str, Any]:
     """Read dropdown choices and defaults directly from ``handwrite_studio.build_parser()`` and ``config/fonts.json``."""
     parser = cli.build_parser()
@@ -72,6 +85,8 @@ def extract_cli_schema(font_config: Optional[Path] = None, offline: bool = False
     fm = FontManager(offline=offline, config_path=font_config)
     fcfg = fm.config
     return {
+        "cli_executable": _active_python_executable(),
+        "cli_prog": parser.prog or "handwrite_studio.py",
         "cli_choices": {
             "font_slot": choices_of("font_slot"),
             "font_mode": choices_of("font_mode"),
@@ -461,7 +476,7 @@ INDEX_HTML = r"""<!DOCTYPE html>
     button.btn-primary { background: var(--text); color: #0b0b0e; border-color: transparent; }
     button.btn-primary:hover { background: #ffffff; }
     button.btn:disabled { opacity: 0.45; cursor: wait; }
-    .cmd-box { background: var(--bg); border: 1px solid var(--border); border-radius: 6px; padding: 0.55rem 0.65rem; font-family: var(--mono); font-size: 0.72rem; color: #cfd1da; white-space: pre-wrap; word-break: break-all; margin: 0; }
+    .cmd-box { background: var(--bg); border: 1px solid var(--border); border-radius: 6px; padding: 0.6rem 0.72rem; font-family: var(--mono); font-size: 0.72rem; line-height: 1.55; color: #cfd1da; white-space: pre-wrap; overflow-wrap: break-word; word-break: normal; overflow-x: auto; margin: 0; }
     .status { font-family: var(--mono); font-size: 0.74rem; color: var(--muted); min-height: 1.1rem; }
     .status.ok { color: var(--ok); }
     .status.err { color: var(--err); }
@@ -649,7 +664,17 @@ INDEX_HTML = r"""<!DOCTYPE html>
   </div>
 
   <script>
-    const state = { pages: [], index: 0, sessionId: null, srcMode: "paste", defaults: {} };
+    const state = {
+      pages: [],
+      index: 0,
+      sessionId: null,
+      srcMode: "paste",
+      defaults: {},
+      cliExecutable: "python3",
+      cliProg: "handwrite_studio.py",
+      uploadedName: "",
+      activeTab: "render",
+    };
     const $ = (id) => document.getElementById(id);
 
     const GEO_SPECS = [
@@ -740,33 +765,76 @@ INDEX_HTML = r"""<!DOCTYPE html>
       return out;
     }
 
+    function quoteArg(val) {
+      return `"${String(val).replace(/\\/g, "\\\\").replace(/"/g, '\\"')}"`;
+    }
+
     function updateCliCommand() {
       const p = payload();
-      const parts = ["python3 handwrite_studio.py"];
-      if (state.srcMode === "batch") {
-        parts.push(`--batch "${p.batch_dir || "./notes"}"`);
-        if (p.out_dir) parts.push(`--out-dir "${p.out_dir}"`);
+      const head = `${state.cliExecutable || "python3"} ${state.cliProg || "handwrite_studio.py"}`;
+      const parts = [head];
+      const watchDir = (p.watch_dir || "").trim();
+      const valFont = (p.validate_font || "").trim();
+      const cacheDir = (p.cache_dir || "").trim();
+
+      if (state.activeTab === "automation" && watchDir) {
+        parts.push(`--watch ${quoteArg(watchDir)}`);
+        const watchOut = ($("watch_out_dir").value || "").trim();
+        if (watchOut) parts.push(`--out-dir ${quoteArg(watchOut)}`);
+        const defDebounce = state.defaults.debounce;
+        if (!Number.isNaN(p.debounce) && defDebounce !== undefined && Math.abs(p.debounce - defDebounce) > 1e-6) {
+          parts.push(`--debounce ${p.debounce}`);
+        }
+        if (p.no_initial_scan) parts.push("--no-initial-scan");
+        if (p.offline) parts.push("--offline");
+        if (cacheDir) parts.push(`--cache-dir ${quoteArg(cacheDir)}`);
+      } else if (state.activeTab === "fonts" && valFont) {
+        parts.push(`--validate-font ${quoteArg(valFont)}`);
+        if ((p.validate_out || "").trim()) parts.push(`--validate-out ${quoteArg(p.validate_out.trim())}`);
+        if (p.promote_slot) parts.push(`--promote-slot ${p.promote_slot}`);
+        if (p.offline) parts.push("--offline");
+        if (cacheDir) parts.push(`--cache-dir ${quoteArg(cacheDir)}`);
       } else {
-        parts.push('--input "notes.md"');
+        if (state.srcMode === "batch") {
+          parts.push(`--batch ${quoteArg((p.batch_dir || "").trim() || "./notes")}`);
+          const batchOut = ($("batch_out_dir").value || "").trim();
+          if (batchOut) parts.push(`--out-dir ${quoteArg(batchOut)}`);
+        } else if (state.srcMode === "upload") {
+          parts.push(`--input ${quoteArg(state.uploadedName || "notes.md")}`);
+        } else {
+          parts.push('--input "notes.md"');
+        }
+        if ((p.output || "").trim()) parts.push(`--output ${quoteArg(p.output.trim())}`);
+        parts.push(`--font-mode ${p.font_mode}`);
+        if ((p.custom_font || "").trim()) parts.push(`--custom-font ${quoteArg(p.custom_font.trim())}`);
+        else if (p.font_slot) parts.push(`--font-slot ${p.font_slot}`);
+        if (p.font_size !== null && !Number.isNaN(p.font_size)) parts.push(`--font-size ${p.font_size}`);
+        parts.push(`--ink ${p.ink}`);
+        parts.push(`--highlighter ${p.highlighter}`);
+        parts.push(`--paper ${p.paper}`);
+        if ((p.title || "").trim()) parts.push(`--title ${quoteArg(p.title.trim())}`);
+        const cleanDate = (p.date || "").trim();
+        parts.push(`--date ${quoteArg(cleanDate)}`);
+        if (p.page_numbers) parts.push("--page-numbers");
+        if (p.footer) parts.push("--footer");
+        if ((p.footer_text || "").trim()) parts.push(`--footer-text ${quoteArg(p.footer_text.trim())}`);
+        if (p.red_headings) parts.push("--red-headings");
+        if (p.circle_headers) parts.push("--circle-headers");
+        if (p.scan) parts.push("--scan");
+        if (p.offline) parts.push("--offline");
+        if (cacheDir) parts.push(`--cache-dir ${quoteArg(cacheDir)}`);
+        if (p.preview_png && (p.preview_png_path || "").trim()) {
+          parts.push(`--preview-png ${quoteArg(p.preview_png_path.trim())}`);
+        }
+        if (p.seed !== null && !Number.isNaN(p.seed)) parts.push(`--seed ${p.seed}`);
+        for (const [key] of GEO_SPECS) {
+          const defVal = state.defaults[key];
+          if (defVal !== undefined && Math.abs(p[key] - defVal) > 1e-6) {
+            parts.push(`--${key.replace(/_/g, "-")} ${p[key]}`);
+          }
+        }
       }
-      if (p.output) parts.push(`--output "${p.output}"`);
-      parts.push(`--font-mode ${p.font_mode}`);
-      if (p.custom_font) parts.push(`--custom-font "${p.custom_font}"`);
-      else parts.push(`--font-slot ${p.font_slot}`);
-      if (p.font_size) parts.push(`--font-size ${p.font_size}`);
-      parts.push(`--ink ${p.ink}`, `--highlighter ${p.highlighter}`, `--paper ${p.paper}`);
-      if (p.title) parts.push(`--title "${p.title}"`);
-      if (p.date !== "") parts.push(`--date "${p.date}"`);
-      if (p.page_numbers) parts.push("--page-numbers");
-      if (p.footer) parts.push("--footer");
-      if (p.footer_text) parts.push(`--footer-text "${p.footer_text}"`);
-      if (p.red_headings) parts.push("--red-headings");
-      if (p.circle_headers) parts.push("--circle-headers");
-      if (p.scan) parts.push("--scan");
-      if (p.offline) parts.push("--offline");
-      if (p.preview_png && p.preview_png_path) parts.push(`--preview-png "${p.preview_png_path}"`);
-      if (p.seed !== null && !Number.isNaN(p.seed)) parts.push(`--seed ${p.seed}`);
-      $("cli_cmd").textContent = parts.join(" ");
+      $("cli_cmd").textContent = parts.join(" \\\n  ");
     }
 
     function showPage(idx) {
@@ -835,6 +903,8 @@ INDEX_HTML = r"""<!DOCTYPE html>
     async function init() {
       const cfg = await (await fetch("/api/config")).json();
       state.defaults = cfg.cli_defaults;
+      state.cliExecutable = cfg.cli_executable || "python3";
+      state.cliProg = cfg.cli_prog || "handwrite_studio.py";
       fillSelect("font_mode", cfg.cli_choices.font_mode, cfg.cli_defaults.font_mode);
       fillSelect("font_slot", cfg.cli_choices.font_slot, cfg.cli_defaults.font_slot);
       fillSelect("font", cfg.cli_choices.font, cfg.cli_defaults.font);
@@ -852,7 +922,9 @@ INDEX_HTML = r"""<!DOCTYPE html>
       document.querySelectorAll(".tab-btn").forEach((btn) => btn.addEventListener("click", () => {
         document.querySelectorAll(".tab-btn, .tab-panel").forEach((el) => el.classList.remove("active"));
         btn.classList.add("active");
+        state.activeTab = btn.dataset.tab;
         $("panel_" + btn.dataset.tab).classList.add("active");
+        updateCliCommand();
       }));
 
       document.querySelectorAll("[data-src]").forEach((btn) => btn.addEventListener("click", () => {
@@ -869,7 +941,9 @@ INDEX_HTML = r"""<!DOCTYPE html>
       $("file_upload").addEventListener("change", async (e) => {
         const f = e.target.files[0];
         if (!f) return;
+        state.uploadedName = f.name;
         $("markdown").value = await f.text();
+        updateCliCommand();
         setStatus(`Loaded ${f.name}`, "ok");
       });
 
@@ -954,8 +1028,11 @@ INDEX_HTML = r"""<!DOCTYPE html>
         } catch (e) { setStatus(e.message, "err"); }
       });
 
-      document.querySelectorAll("#panel_render input, #panel_render select, #panel_render textarea")
-        .forEach((el) => { el.addEventListener("input", updateCliCommand); el.addEventListener("change", updateCliCommand); });
+      document.querySelectorAll(
+        "#panel_render input, #panel_render select, #panel_render textarea, " +
+        "#panel_automation input, #panel_automation select, " +
+        "#panel_fonts input, #panel_fonts select"
+      ).forEach((el) => { el.addEventListener("input", updateCliCommand); el.addEventListener("change", updateCliCommand); });
       $("preview_png").addEventListener("change", () => $("btn_dl_png").classList.toggle("hidden", !$("preview_png").checked || !state.pages.length));
       await renderPreview();
     }

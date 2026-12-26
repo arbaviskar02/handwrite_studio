@@ -109,7 +109,11 @@ def _build_layout(args: argparse.Namespace) -> PaperLayout:
     )
 
 
-def _build_render_config(args: argparse.Namespace, title_override: Optional[str] = None) -> RenderConfig:
+def _build_render_config(
+    args: argparse.Namespace,
+    title_override: Optional[str] = None,
+    base_dir: Optional[Path] = None,
+) -> RenderConfig:
     date_text = args.date if args.date != "" else None
     return RenderConfig(
         font_preset=args.font,
@@ -132,6 +136,7 @@ def _build_render_config(args: argparse.Namespace, title_override: Optional[str]
         font_size_px=args.font_size,
         offline=args.offline,
         cache_dir=args.cache_dir,
+        base_dir=base_dir,
         layout=_build_layout(args),
     )
 
@@ -189,7 +194,7 @@ def batch_render_folder(
     for src in sources:
         content = src.read_text(encoding="utf-8")
         title = args.title if args.title is not None else src.stem.replace("_", " ").replace("-", " ").title()
-        cfg = _build_render_config(args, title_override=title)
+        cfg = _build_render_config(args, title_override=title, base_dir=src.parent)
         pdf_dest = dest_dir / f"{src.stem}.pdf"
         saved = render_text_to_pdf(content, pdf_dest, cfg, font_manager=fm)
         print(f"[batch] Rendered '{src.name}' -> '{saved}'")
@@ -266,7 +271,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             def handle_file(src_path: Path, pdf_target: Path) -> Path:
                 content = src_path.read_text(encoding="utf-8")
                 title = args.title if args.title is not None else src_path.stem.replace("_", " ").replace("-", " ").title()
-                cfg = _build_render_config(args, title_override=title)
+                cfg = _build_render_config(args, title_override=title, base_dir=src_path.parent)
                 return render_text_to_pdf(content, pdf_target, cfg, font_manager=fm)
 
             observer, handler = start_folder_watcher(
@@ -314,7 +319,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 return 2
             content = input_path.read_text(encoding="utf-8")
             out_path = args.output or default_output_path(input_path.stem)
-            cfg = _build_render_config(args)
+            cfg = _build_render_config(args, base_dir=input_path.parent)
             saved = render_text_to_pdf(content, out_path, cfg, preview_png=args.preview_png)
             print(f"Rendered '{input_path}' -> {saved}")
             return 0

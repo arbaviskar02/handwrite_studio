@@ -7,7 +7,26 @@ from dataclasses import dataclass, field
 from typing import List, Optional, Tuple, Union
 
 HEADING_RE = re.compile(r"^(#{1,6})\s+(.*?)\s*#*\s*$")
-FENCE_RE = re.compile(r"^\s*(`{3,}|~{3,})\s*([A-Za-z0-9_+#.\-]*)\s*$")
+FENCE_RE = re.compile(r"^[ \t]*(`{3,}|~{3,})[ \t]*([^`\r\n]*?)[ \t]*$")
+_BARE_FENCE_LABEL_RE = re.compile(
+    r"^[ \t]*(?:[-*][ \t]+)?(text|txt|plain|diagram|mindmap|flow|flowchart|ascii|java|jsp|xml|html|css|js|javascript|ts|typescript|python|py|sql|json|bash|sh|yaml|yml|c|cpp)[ \t]*$",
+    re.IGNORECASE,
+)
+IMAGE_LINE_RE = re.compile(
+    r"^[ \t]*!\[([^\]]*)\]\((?:<([^>]+)>|([^)\"\s]+))(?:[ \t]+\"([^\"]*)\")?\)[ \t]*$"
+)
+
+
+def _normalize_fence_language(raw_info: str) -> str:
+    """Strip bullet prefixes/extra whitespace from fence info strings like '- java' or 'text'."""
+    cleaned = raw_info.strip()
+    cleaned = re.sub(r"^[-*•]+[ \t]*", "", cleaned).strip()
+    if not cleaned:
+        return ""
+    token = cleaned.split()[0].strip().lower()
+    return token
+
+
 BULLET_RE = re.compile(r"^([ \t]*)([-*+])\s+(.*)$")
 NUMBERED_RE = re.compile(r"^([ \t]*)(\d+)[.)]\s+(.*)$")
 CIRCLED_LIST_RE = re.compile(r"^([ \t]*)([①②③④⑤⑥⑦⑧])\s*(.*)$")
@@ -111,6 +130,14 @@ class TableBlock:
 
 
 @dataclass(frozen=True)
+class ImageBlock:
+    """Standalone embedded image block (``![alt](path.png)``)."""
+
+    alt: str
+    path: str
+
+
+@dataclass(frozen=True)
 class HorizontalRuleBlock:
     """Hand-drawn horizontal divider rule."""
 
@@ -123,6 +150,7 @@ Block = Union[
     CodeBlock,
     CalloutBlock,
     TableBlock,
+    ImageBlock,
     HorizontalRuleBlock,
 ]
 
@@ -490,6 +518,7 @@ def _starts_structural_block(line: str) -> bool:
         or CIRCLED_LIST_RE.match(line)
         or HEADING_RE.match(line)
         or FENCE_RE.match(line)
+        or IMAGE_LINE_RE.match(line)
         or line.lstrip().startswith(">")
         or HR_RE.match(line)
     )
@@ -518,6 +547,43 @@ def parse_markdown(text: str) -> List[Block]:
             i += 1
             continue
 
+        # Standalone image embed: ![alt](path.png)
+        img_match = IMAGE_LINE_RE.match(line)
+        if img_match:
+            flush_paragraph()
+            alt_text = img_match.group(1).strip()
+            img_path = (img_match.group(2) or img_match.group(3) or "").strip()
+            blocks.append(ImageBlock(alt=alt_text, path=img_path))
+            i += 1
+            continue
+
+        # Consume standalone fence label lines (e.g. 'text', 'java', '- java', 'jsp', 'xml')
+        # immediately preceding an unlabeled opening fence so they never render as body text.
+        bare_label_match = _BARE_FENCE_LABEL_RE.match(line)
+        if bare_label_match:
+            look_idx = i + 1
+            while look_idx < n and not lines[look_idx].strip():
+                look_idx += 1
+            if look_idx < n:
+                next_fence = FENCE_RE.match(lines[look_idx])
+                if next_fence and not _normalize_fence_language(next_fence.group(2)):
+                    flush_paragraph()
+                    fence_marker = next_fence.group(1)
+                    fence_char = fence_marker[0]
+                    fence_len = len(fence_marker)
+                    language = bare_label_match.group(1).lower()
+                    code_lines: List[str] = []
+                    i = look_idx + 1
+                    while i < n:
+                        close_line = lines[i].lstrip()
+                        if close_line.startswith(fence_char * fence_len) and close_line.strip().strip(fence_char) == "":
+                            i += 1
+                            break
+                        code_lines.append(lines[i])
+                        i += 1
+                    blocks.append(CodeBlock(code="\n".join(code_lines), language=language))
+                    continue
+
         # Fenced code block — verbatim preservation of brackets, quotes, JSP tags, and indentation.
         fence_match = FENCE_RE.match(line)
         if fence_match:
@@ -525,8 +591,8 @@ def parse_markdown(text: str) -> List[Block]:
             fence_marker = fence_match.group(1)
             fence_char = fence_marker[0]
             fence_len = len(fence_marker)
-            language = fence_match.group(2).strip()
-            code_lines: List[str] = []
+            language = _normalize_fence_language(fence_match.group(2))
+            code_lines = []
             i += 1
             while i < n:
                 close_line = lines[i].lstrip()

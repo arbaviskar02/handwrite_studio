@@ -93,6 +93,9 @@ def _normalize_for_pdf_text_layer(text: str, strip_leading: bool = True) -> str:
     return normalize_text_line(text, strip_leading=strip_leading)
 
 
+_LEADING_CIRCLED_ONLY_RE = re.compile(r"^[ \t]+(?=(?:[①-⑧]|\([1-8]\)))")
+
+
 def _write_text_block(
     pdf: canvas.Canvas,
     lines: Sequence[str],
@@ -104,7 +107,8 @@ def _write_text_block(
 ) -> None:
     cleaned: List[str] = []
     for raw_line in lines:
-        safe_line = normalize_text_line(raw_line, strip_leading=strip_leading)
+        should_strip = strip_leading or bool(_LEADING_CIRCLED_ONLY_RE.match(raw_line))
+        safe_line = normalize_text_line(raw_line, strip_leading=should_strip)
         if safe_line.strip():
             for idx in range(0, len(safe_line), 160):
                 cleaned.append(safe_line[idx : idx + 160])

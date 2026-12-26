@@ -10,6 +10,7 @@ from typing import Dict, List, Optional, Sequence, Tuple
 
 from PIL import Image, ImageChops, ImageDraw, ImageFont
 
+from .diagram_renderer import render_diagram_block
 from .effects import (
     HIGHLIGHTER_PRESETS,
     INK_PRESETS,
@@ -30,6 +31,7 @@ from .parser import (
     CodeBlock,
     HeadingBlock,
     HorizontalRuleBlock,
+    ImageBlock,
     InlineSpan,
     NumberedItemBlock,
     ParagraphBlock,
@@ -114,6 +116,7 @@ class RenderConfig:
     font_size_px: Optional[int] = None
     offline: bool = False
     cache_dir: Optional[Path] = None
+    base_dir: Optional[Path] = None
     layout: PaperLayout = PaperLayout()
 
 
@@ -938,6 +941,70 @@ class HandwritingRenderer:
 
     def _render_code_block(self, block: CodeBlock) -> None:
         lh = self.layout.line_height_px
+        raw_lang = block.language.strip()
+        safe_first_y = max(self.layout.first_line_px, self.layout.header_line_px + self.body_font.size * 1.45)
+        full_page_capacity = self.layout.bottom_px - (safe_first_y - lh * 0.40)
+
+        # Native offline graphical diagram & mind-map pass (atomic across page breaks).
+        diag_max_w = int(max(360.0, self.layout.content_width_px - 24.0))
+        diag = render_diagram_block(
+            code=block.code,
+            language=raw_lang,
+            max_width=diag_max_w,
+            label_font=self.body_font,
+            root_font=self.h2_font,
+            small_font=self.small_font,
+            ink=self.ink,
+            highlighter_name=self.default_hl_name,
+            physics=self.physics,
+        )
+        if diag is not None:
+            tint_img = diag.tint_layer
+            ink_img = diag.ink_layer
+            draw_w, draw_h = diag.width, diag.height
+
+            # Never split a diagram mid-graphic: scale down cleanly if taller than a single full page.
+            max_diag_h = max(180.0, full_page_capacity - 24.0)
+            if draw_h > max_diag_h:
+                ratio = max_diag_h / float(draw_h)
+                draw_w = max(1, int(round(draw_w * ratio)))
+                draw_h = max(1, int(round(draw_h * ratio)))
+                tint_img = tint_img.resize((draw_w, draw_h), Image.Resampling.LANCZOS)
+                ink_img = ink_img.resize((draw_w, draw_h), Image.Resampling.LANCZOS)
+
+            page = self._current_page()
+            top_y = page.cursor_y - lh * 0.32
+            if top_y + draw_h > self.layout.bottom_px and page.line_index > 0:
+                page = self._new_page()
+                top_y = page.cursor_y - lh * 0.32
+
+            draw_x = int(round(self.layout.left_px + max(0.0, (self.layout.content_width_px - draw_w) / 2.0)))
+            draw_y = int(round(max(self.layout.header_line_px + 8.0, top_y)))
+            page.tint.alpha_composite(tint_img, dest=(draw_x, draw_y))
+            page.ink.alpha_composite(ink_img, dest=(draw_x, draw_y))
+
+            for raw_txt in diag.text_lines:
+                safe_txt = normalize_text_line(raw_txt, strip_leading=True)
+                if safe_txt.strip():
+                    page.text_lines.append(safe_txt)
+
+            self._code_block_placements.append(
+                {
+                    "language": raw_lang,
+                    "kind": diag.kind,
+                    "line_count": len(block.code.splitlines()),
+                    "pages": [len(self.pages)],
+                    "chunks": 1,
+                }
+            )
+            next_line_idx = max(
+                page.line_index + 1,
+                int(math.ceil((draw_y + draw_h + lh * 0.42 - self.layout.first_line_px) / lh)),
+            )
+            page.line_index = next_line_idx
+            page.cursor_y = self.layout.first_line_px + next_line_idx * lh
+            return
+
         # Extra vertical step & bottom padding ensures descenders never touch the dashed frame.
         code_step = max(lh * 0.78, self.mono_font.size * 1.48)
         indent_x = self.layout.left_px + 30.0
@@ -952,20 +1019,41 @@ class HandwritingRenderer:
         max_chars = max(18, int(inner_w // char_w))
         code_lines = self._wrap_code_lines(block.code, max_chars)
 
+        # Keep fenced code/ASCII diagrams atomic whenever the full box fits on one page.
+        full_box_h = pad_top + pad_bottom + len(code_lines) * code_step
+
+        page = self._current_page()
+        if full_box_h <= full_page_capacity and page.line_index > 0:
+            if (page.cursor_y - lh * 0.40) + full_box_h > self.layout.bottom_px:
+                page = self._new_page()
+
+        # Display badge only for meaningful code languages (never emit bare 'text' noise).
+        display_lang = "" if raw_lang.lower() in ("", "text", "txt", "plain") else raw_lang
+
         remaining = list(code_lines)
         first_chunk = True
+        pages_used: List[int] = []
         while remaining:
             page = self._current_page()
-            avail_h = self.layout.bottom_px - page.cursor_y
-            max_rows_here = int((avail_h - pad_top - pad_bottom - 16.0) // code_step)
-            if max_rows_here < 2 and page.line_index > 0:
+            avail_h = self.layout.bottom_px - (page.cursor_y - lh * 0.40)
+            max_rows_here = int((avail_h - pad_top - pad_bottom + 1e-6) // code_step)
+            if full_box_h <= full_page_capacity and (
+                len(remaining) <= max_rows_here
+                or (page.cursor_y - lh * 0.40) + full_box_h <= self.layout.bottom_px + 1e-6
+            ):
+                chunk_rows = remaining
+                remaining = []
+            elif max_rows_here < 2 and page.line_index > 0:
                 page = self._new_page()
-                avail_h = self.layout.bottom_px - page.cursor_y
-                max_rows_here = max(2, int((avail_h - pad_top - pad_bottom - 16.0) // code_step))
+                avail_h = self.layout.bottom_px - (page.cursor_y - lh * 0.40)
+                max_rows_here = max(2, int((avail_h - pad_top - pad_bottom) // code_step))
+                chunk_rows = remaining[:max_rows_here]
+                remaining = remaining[len(chunk_rows) :]
+            else:
+                chunk_rows = remaining[: max(1, max_rows_here)]
+                remaining = remaining[len(chunk_rows) :]
 
-            chunk_rows = remaining[: max(1, max_rows_here)]
-            remaining = remaining[len(chunk_rows) :]
-
+            pages_used.append(len(self.pages))
             box_y0 = page.cursor_y - lh * 0.40
             box_y1 = box_y0 + pad_top + pad_bottom + len(chunk_rows) * code_step
 
@@ -985,9 +1073,14 @@ class HandwritingRenderer:
                 amplitude=1.0,
             )
 
-            if first_chunk and block.language:
-                tag_text = f" {block.language} "
-                tw = self._measure_text(tag_text, self.mono_label_font)
+            badge_text = ""
+            if first_chunk and display_lang:
+                badge_text = f" {display_lang} "
+            elif not first_chunk:
+                badge_text = f" {display_lang} (cont.) " if display_lang else " (cont.) "
+
+            if badge_text:
+                tw = self._measure_text(badge_text, self.mono_label_font)
                 tx0 = box_x0 + 22.0
                 ty0 = box_y0 - 15.0
                 paper_bg = self._base_paper_template.getpixel((int(box_x0 + 30), int(max(0, box_y0 - 20))))
@@ -995,7 +1088,7 @@ class HandwritingRenderer:
                 ink_draw.rectangle([tx0, ty0, tx0 + tw + 6, ty0 + 32], fill=(pill_rgb[0], pill_rgb[1], pill_rgb[2], 252))
                 self._draw_styled_run(
                     page,
-                    [InlineSpan(text=tag_text, code=True)],
+                    [InlineSpan(text=badge_text, code=True)],
                     start_x=tx0 + 2,
                     baseline_y=box_y0 + 8.0,
                     font=self.mono_label_font,
@@ -1003,6 +1096,7 @@ class HandwritingRenderer:
                     alpha_scale=0.95,
                     disable_jitter=True,
                     code_mode=True,
+                    record_text=False,
                 )
             first_chunk = False
 
@@ -1025,6 +1119,15 @@ class HandwritingRenderer:
             page.cursor_y = self.layout.first_line_px + next_line_idx * lh
             if remaining:
                 self._new_page()
+
+        self._code_block_placements.append(
+            {
+                "language": raw_lang,
+                "line_count": len(code_lines),
+                "pages": pages_used,
+                "chunks": len(pages_used),
+            }
+        )
 
     def _render_callout(self, block: CalloutBlock) -> None:
         lh = self.layout.line_height_px
@@ -1219,6 +1322,113 @@ class HandwritingRenderer:
         page.line_index = next_idx
         page.cursor_y = self.layout.first_line_px + next_idx * lh
 
+    def _render_image(self, block: ImageBlock) -> None:
+        lh = self.layout.line_height_px
+        safe_first_y = max(self.layout.first_line_px, self.layout.header_line_px + self.body_font.size * 1.45)
+        raw_path = Path(block.path).expanduser()
+        if raw_path.is_absolute():
+            resolved = raw_path
+        elif self.config.base_dir is not None:
+            resolved = (Path(self.config.base_dir) / raw_path).resolve()
+        else:
+            resolved = raw_path.resolve()
+
+        alt_label = block.alt.strip() or raw_path.name or "Embedded image"
+        caption_h = (self.meta_font.size * 1.45) if block.alt.strip() else 0.0
+        max_w = max(240.0, self.layout.content_width_px * 0.90)
+        max_h = max(180.0, min((self.layout.bottom_px - safe_first_y) - caption_h - 48.0, self.layout.content_width_px * 0.68))
+
+        loaded: Optional[Image.Image] = None
+        error_note = ""
+        if resolved.is_file():
+            try:
+                with Image.open(resolved) as src:
+                    rgba = src.convert("RGBA")
+                    white_bg = Image.new("RGBA", rgba.size, (255, 255, 255, 255))
+                    loaded = Image.alpha_composite(white_bg, rgba).convert("RGB")
+            except Exception as exc:
+                error_note = str(exc)
+        else:
+            error_note = "file not found"
+
+        if loaded is None:
+            box_w = min(max_w, self.layout.content_width_px * 0.86)
+            box_h = max(136.0, lh * 1.65)
+            page = self._current_page()
+            top_y = page.cursor_y - lh * 0.25
+            if top_y + box_h > self.layout.bottom_px and page.line_index > 0:
+                page = self._new_page()
+                top_y = page.cursor_y - lh * 0.25
+
+            bx0 = self.layout.left_px + (self.layout.content_width_px - box_w) / 2.0
+            bx1 = bx0 + box_w
+            by0 = top_y
+            by1 = by0 + box_h
+            td = ImageDraw.Draw(page.tint, "RGBA")
+            td.rounded_rectangle([bx0, by0, bx1, by1], radius=8, fill=(242, 240, 236, 130))
+            idraw = ImageDraw.Draw(page.ink, "RGBA")
+            self.physics.draw_hand_box(
+                idraw, bx0, by0, bx1, by1,
+                color=self._ink_rgba(alpha=min(195, self.ink.base_alpha - 25), rgb_override=(120, 72, 68)),
+                width=3, dashed=True, amplitude=1.0,
+            )
+            msg = f"[Image missing: {alt_label}]"
+            mw = self._measure_text(msg, self.meta_font)
+            idraw.text((bx0 + (box_w - mw) / 2.0, by0 + (box_h - self.meta_font.size) / 2.0 - 4.0), msg, font=self.meta_font, fill=self._ink_rgba(alpha=210, rgb_override=(112, 58, 54)))
+            page.text_lines.append(normalize_text_line(msg, strip_leading=True))
+            self._image_placements.append(
+                {"path": str(block.path), "alt": alt_label, "status": "fallback", "reason": error_note, "page": len(self.pages)}
+            )
+            next_idx = max(page.line_index + 1, int(math.ceil((by1 + lh * 0.35 - self.layout.first_line_px) / lh)))
+            page.line_index = next_idx
+            page.cursor_y = self.layout.first_line_px + next_idx * lh
+            return
+
+        # Deterministic aspect-preserving sizing (cap upscaling at 2.0x to avoid pixelation).
+        src_w, src_h = loaded.size
+        scale = min(max_w / max(1.0, src_w), max_h / max(1.0, src_h), 2.0)
+        draw_w = max(1, int(round(src_w * scale)))
+        draw_h = max(1, int(round(src_h * scale)))
+        resized = loaded.resize((draw_w, draw_h), Image.Resampling.LANCZOS) if (draw_w, draw_h) != (src_w, src_h) else loaded
+        total_h = draw_h + caption_h + 16.0
+
+        page = self._current_page()
+        top_y = page.cursor_y - lh * 0.25
+        if top_y + total_h > self.layout.bottom_px and page.line_index > 0:
+            page = self._new_page()
+            top_y = page.cursor_y - lh * 0.25
+
+        dx = int(round(self.layout.left_px + (self.layout.content_width_px - draw_w) / 2.0))
+        dy = int(round(max(self.layout.header_line_px + 8.0, top_y)))
+        # Multiply composite onto hl_multiply so white backgrounds drop cleanly over rulings/paper texture.
+        region = page.hl_multiply.crop((dx, dy, dx + draw_w, dy + draw_h))
+        blended = ImageChops.multiply(region, resized)
+        page.hl_multiply.paste(blended, (dx, dy))
+
+        if block.alt.strip():
+            cap = block.alt.strip()
+            cw = self._measure_text(cap, self.meta_font)
+            cap_x = self.layout.left_px + max(0.0, (self.layout.content_width_px - cw) / 2.0)
+            cap_y = dy + draw_h + self.meta_font.size * 1.05
+            self._draw_styled_run(
+                page,
+                [InlineSpan(text=cap, italic=True)],
+                start_x=cap_x,
+                baseline_y=cap_y,
+                font=self.meta_font,
+                alpha_scale=0.78,
+                disable_jitter=True,
+            )
+        else:
+            page.text_lines.append(normalize_text_line(f"[Image: {alt_label}]", strip_leading=True))
+
+        self._image_placements.append(
+            {"path": str(resolved), "alt": alt_label, "status": "embedded", "size": (draw_w, draw_h), "page": len(self.pages)}
+        )
+        next_idx = max(page.line_index + 1, int(math.ceil((dy + total_h + lh * 0.35 - self.layout.first_line_px) / lh)))
+        page.line_index = next_idx
+        page.cursor_y = self.layout.first_line_px + next_idx * lh
+
     def _render_hr(self) -> None:
         page = self._ensure_space(self.layout.line_height_px)
         ink_draw = ImageDraw.Draw(page.ink, "RGBA")
@@ -1231,6 +1441,8 @@ class HandwritingRenderer:
         """Render parsed Markdown blocks and return ``(page_images, per_page_text_sections)``."""
         self.pages = []
         self._heading_underlines: List[Dict[str, object]] = []
+        self._code_block_placements: List[Dict[str, object]] = []
+        self._image_placements: List[Dict[str, object]] = []
         clean_date = _normalize_date_text(self.config.date_text)
         self._suppress_page1_date = _doc_has_matching_header_date(blocks, clean_date)
         self._new_page()
@@ -1250,6 +1462,8 @@ class HandwritingRenderer:
                 self._render_callout(block)
             elif isinstance(block, TableBlock):
                 self._render_table(block)
+            elif isinstance(block, ImageBlock):
+                self._render_image(block)
             elif isinstance(block, HorizontalRuleBlock):
                 self._render_hr()
 

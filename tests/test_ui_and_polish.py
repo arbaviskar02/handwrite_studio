@@ -124,6 +124,18 @@ class TestStudioUIConfigContract(unittest.TestCase):
             self.assertEqual(data["element_map"], dict(fcfg.element_map))
             self.assertEqual(set(data["slot_status"].keys()), set(fcfg.slots.keys()))
             self.assertEqual(data["slot_status"]["cursive"]["file"], "Caveat-Regular.ttf")
+            self.assertEqual(data["cli_executable"], preview_app._active_python_executable())
+            self.assertEqual(data["cli_prog"], parser.prog or "handwrite_studio.py")
+
+            # Verify CLI readout box avoids mid-word wrapping and emits active executable, --date, and line breaks.
+            html = preview_app.INDEX_HTML
+            self.assertNotIn("word-break: break-all", html)
+            self.assertIn("word-break: normal", html)
+            self.assertIn("white-space: pre-wrap", html)
+            self.assertIn("state.cliExecutable", html)
+            self.assertIn("state.cliProg", html)
+            self.assertIn("--date ${quoteArg(cleanDate)}", html)
+            self.assertIn('parts.join(" \\\\\\n  ")', html)
 
             # Verify calibration endpoint returns valid A4 PDF + preview image.
             cal_req = urllib.request.Request(

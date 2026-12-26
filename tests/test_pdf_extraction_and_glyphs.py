@@ -8,7 +8,9 @@ from pathlib import Path
 
 import handwrite_studio as cli
 from src.fonts import FontManager, read_font_cmap, validate_font_file
-from src.pdf_builder import extract_pdf_text, extract_pdf_text_blocks, normalize_text_line
+from src.parser import CodeBlock, parse_markdown
+from src.pdf_builder import PageTextSections, assemble_pdf_bytes, extract_pdf_text, extract_pdf_text_blocks, normalize_text_line
+from src.renderer import HandwritingRenderer, RenderConfig
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 SAMPLE_CDAC_JSP = REPO_ROOT / "tests" / "sample_cdac_jsp.md"
@@ -203,6 +205,224 @@ class TestPdfExtractionAndGlyphs(unittest.TestCase):
             jsp_text = "\n".join(extract_pdf_text(build_dir / "02_jsp.pdf"))
             self.assertIn('<jsp:useBean property="age" value="35" />', jsp_text)
             self.assertIn("Page 1 of 1", jsp_text)
+
+    def test_fence_info_strings_stripped_from_body_and_text_layer(self) -> None:
+        md = (
+            "```text\n"
+            "+-------+\n"
+            "|  Box  |\n"
+            "+-------+\n"
+            "```\n\n"
+            "```java\n"
+            "public class DemoOne {}\n"
+            "```\n\n"
+            "```- java\n"
+            "public class DemoTwo {}\n"
+            "```\n\n"
+            "```jsp\n"
+            "<%= request.getMethod() %>\n"
+            "```\n\n"
+            "```xml\n"
+            "<web-app></web-app>\n"
+            "```\n\n"
+            "text\n"
+            "```\n"
+            "ASCII_BARELY_LABELED\n"
+            "```\n\n"
+            "- java\n"
+            "```\n"
+            "public class DemoThree {}\n"
+            "```\n\n"
+            "java\n\n"
+            "```\n"
+            "public class DemoFour {}\n"
+            "```\n"
+        )
+        blocks = parse_markdown(md)
+        self.assertEqual(len(blocks), 8, f"Expected 8 pure CodeBlocks, got: {blocks}")
+        self.assertTrue(all(isinstance(b, CodeBlock) for b in blocks))
+        self.assertEqual(
+            [b.language for b in blocks if isinstance(b, CodeBlock)],
+            ["text", "java", "java", "jsp", "xml", "text", "java", "java"],
+        )
+
+        cfg = RenderConfig(
+            font_slot="blend",
+            font_mode="element",
+            ink_preset="dark_gel",
+            paper_preset="ruled",
+            seed=11,
+            offline=True,
+        )
+        renderer = HandwritingRenderer(cfg)
+        pages, sections = renderer.render_blocks_with_sections(blocks)
+        pdf_bytes = assemble_pdf_bytes(pages, page_sections=sections)
+        with tempfile.TemporaryDirectory() as tmp:
+            pdf_path = Path(tmp) / "fences.pdf"
+            pdf_path.write_bytes(pdf_bytes)
+            body_lines: list[str] = []
+            for p_blocks in extract_pdf_text_blocks(pdf_path):
+                for ln in p_blocks[0].splitlines():
+                    body_lines.append(ln.strip())
+
+        for noise in ("text", "java", "- java", "jsp", "xml", "```", "```text", "```java", "```- java"):
+            self.assertNotIn(noise, body_lines, f"Fence info string leaked into PDF text layer: {noise!r}")
+        for expected in ("public class DemoOne {}", "public class DemoTwo {}", "<web-app></web-app>", "ASCII_BARELY_LABELED"):
+            self.assertIn(expected, body_lines)
+
+    def test_atomic_ascii_diagram_stays_intact_across_page_break(self) -> None:
+        filler = "\n\n".join(f"Line {i:02d}: Servlet container overview note." for i in range(1, 21))
+        diagram_lines = [
+            "+---------------------------+",
+            "|   Jakarta EE Container    |",
+            "|  +---------------------+  |",
+            "|  | init()              |  |",
+            "|  |   |                 |  |",
+            "|  |   v                 |  |",
+            "|  | service() / doGet() |  |",
+            "|  |   |                 |  |",
+            "|  |   v                 |  |",
+            "|  | destroy()           |  |",
+            "|  +---------------------+  |",
+            "+---------------------------+",
+        ]
+        md = f"{filler}\n\n```text\n" + "\n".join(diagram_lines) + "\n```\n"
+        blocks = parse_markdown(md)
+        cfg = RenderConfig(
+            font_slot="blend",
+            font_mode="element",
+            ink_preset="dark_gel",
+            paper_preset="ruled",
+            title="Web Java Day 1",
+            date_text="2026-12-26",
+            page_numbers=True,
+            footer=True,
+            seed=42,
+            offline=True,
+        )
+        renderer = HandwritingRenderer(cfg)
+        pages, sections = renderer.render_blocks_with_sections(blocks)
+        self.assertEqual(len(renderer._code_block_placements), 1)
+        placement = renderer._code_block_placements[0]
+        self.assertEqual(placement["chunks"], 1, f"Diagram split across pages: {placement}")
+        self.assertEqual(placement["pages"], [2], f"Expected diagram to move intact to page 2, got {placement}")
+
+        pdf_bytes = assemble_pdf_bytes(pages, page_sections=sections)
+        with tempfile.TemporaryDirectory() as tmp:
+            pdf_path = Path(tmp) / "atomic_diagram.pdf"
+            pdf_path.write_bytes(pdf_bytes)
+            page_blocks = extract_pdf_text_blocks(pdf_path)
+            self.assertEqual(len(page_blocks), 2)
+            p2_body = page_blocks[1][1]
+            self.assertIn("Jakarta EE Container", p2_body)
+            self.assertIn("init()", p2_body)
+            self.assertIn("service() / doGet()", p2_body)
+            self.assertIn("destroy()", p2_body)
+            self.assertNotIn("Jakarta EE Container", page_blocks[0][1])
+
+        # Also verify oversized (>1 full page) blocks split cleanly across pages instead of clipping.
+        huge_lines = "\n".join(f"step_{i:02d}();" for i in range(1, 56))
+        huge_renderer = HandwritingRenderer(cfg)
+        huge_renderer.render_blocks_with_sections(parse_markdown(f"```java\n{huge_lines}\n```\n"))
+        self.assertEqual(len(huge_renderer._code_block_placements), 1)
+        self.assertGreaterEqual(huge_renderer._code_block_placements[0]["chunks"], 2)
+
+    def test_page1_all_eight_enterprise_services_circled_extraction(self) -> None:
+        expected_services = [
+            "(1) Scalability",
+            "(2) Availability",
+            "(3) Persistency",
+            "(4) Transaction Management",
+            "(5) Concurrency",
+            "(6) Security",
+            "(7) Asynchronous Messaging",
+            "(8) Task Scheduling",
+        ]
+
+        # 1) Verify real Day_1_AdvJAVA.md Page 1 body block contains all 8 cleanly.
+        with tempfile.TemporaryDirectory() as tmp:
+            out_pdf = Path(tmp) / "day1_p1.pdf"
+            font_args = ["--custom-font", str(ANANT_BLEND)] if ANANT_BLEND.is_file() else ["--font-slot", "blend", "--offline"]
+            rc = cli.main(
+                [
+                    "--input",
+                    str(DAY1_ADVJAVA),
+                    *font_args,
+                    "--ink",
+                    "dark_gel",
+                    "--paper",
+                    "ruled",
+                    "--title",
+                    "Web Java Day 1",
+                    "--date",
+                    "2026-12-26",
+                    "--page-numbers",
+                    "--footer",
+                    "--seed",
+                    "42",
+                    "--output",
+                    str(out_pdf),
+                ]
+            )
+            self.assertEqual(rc, 0)
+            p1_body_lines = extract_pdf_text_blocks(out_pdf)[0][1].splitlines()
+            for svc in expected_services:
+                self.assertIn(svc, p1_body_lines)
+            for ln in p1_body_lines:
+                self.assertEqual(ln, ln.lstrip(" \t"))
+
+        # 2) Verify literal Unicode ①–⑧ items with erratic leading/inner whitespace.
+        unicode_md = "\n".join(
+            [
+                "# Enterprise Services",
+                "",
+                "  ①Scalability",
+                "②  Availability",
+                "  ③   Persistency",
+                "④Transaction Management",
+                "  ⑤ Concurrency",
+                "⑥Security",
+                "  ⑦  Asynchronous Messaging",
+                "⑧   Task Scheduling",
+            ]
+        )
+        cfg = RenderConfig(font_slot="blend", ink_preset="dark_gel", paper_preset="ruled", seed=3, offline=True)
+        renderer = HandwritingRenderer(cfg)
+        pages, sections = renderer.render_blocks_with_sections(parse_markdown(unicode_md))
+        pdf_bytes = assemble_pdf_bytes(pages, page_sections=sections)
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / "unicode_circled.pdf"
+            p.write_bytes(pdf_bytes)
+            body_lines = extract_pdf_text_blocks(p)[0][0].splitlines()
+            for svc in expected_services:
+                self.assertIn(svc, body_lines)
+            for ln in body_lines:
+                self.assertEqual(ln, ln.lstrip(" \t"))
+
+        # 3) Direct PageTextSections guard (strip_leading=False inside _write_text_block).
+        raw_sections = [
+            PageTextSections(
+                body=[
+                    "  ①Scalability",
+                    "   ②  Availability",
+                    "    ③Persistency",
+                    " ④ Transaction Management",
+                    "  ⑤  Concurrency",
+                    "   ⑥Security",
+                    "  ⑦ Asynchronous Messaging",
+                    " ⑧   Task Scheduling",
+                    "    indentedCode();",
+                ]
+            )
+        ]
+        direct_bytes = assemble_pdf_bytes(pages[:1], page_sections=raw_sections)
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / "direct_circled.pdf"
+            p.write_bytes(direct_bytes)
+            direct_lines = extract_pdf_text_blocks(p)[0][0].splitlines()
+            for svc in expected_services:
+                self.assertIn(svc, direct_lines)
+            self.assertIn("    indentedCode();", direct_lines)
 
 
 if __name__ == "__main__":
