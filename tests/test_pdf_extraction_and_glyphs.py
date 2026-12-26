@@ -82,14 +82,14 @@ class TestPdfExtractionAndGlyphs(unittest.TestCase):
 
                 all_body_lines.extend(body_lines)
 
-            # Numbered/circled list items and lifecycle methods retain markers on the same line.
+            # Explicit numbered list items and lifecycle methods retain literal N. markers on the same line.
             for expected in (
-                "(3) Persistency",
-                "(5) Concurrency",
-                "(2) Service",
-                "(3) Destroy",
-                "(2) service()",
-                "(3) destroy()",
+                "3. Persistency",
+                "5. Concurrency",
+                "2. Service",
+                "3. Destroy",
+                "2. service()",
+                "3. destroy()",
             ):
                 self.assertIn(expected, all_body_lines, f"Missing normalized list item: {expected!r}")
 
@@ -339,7 +339,7 @@ class TestPdfExtractionAndGlyphs(unittest.TestCase):
             "(8) Task Scheduling",
         ]
 
-        # 1) Verify real Day_1_AdvJAVA.md Page 1 body block contains all 8 cleanly.
+        # 1) Verify real Day_1_AdvJAVA.md Page 1 body block preserves explicit 1.–8. markers cleanly.
         with tempfile.TemporaryDirectory() as tmp:
             out_pdf = Path(tmp) / "day1_p1.pdf"
             font_args = ["--custom-font", str(ANANT_BLEND)] if ANANT_BLEND.is_file() else ["--font-slot", "blend", "--offline"]
@@ -366,7 +366,17 @@ class TestPdfExtractionAndGlyphs(unittest.TestCase):
             )
             self.assertEqual(rc, 0)
             p1_body_lines = extract_pdf_text_blocks(out_pdf)[0][1].splitlines()
-            for svc in expected_services:
+            expected_numbered = [
+                "1. Scalability",
+                "2. Availability",
+                "3. Persistency",
+                "4. Transaction Management",
+                "5. Concurrency",
+                "6. Security",
+                "7. Asynchronous Messaging",
+                "8. Task Scheduling",
+            ]
+            for svc in expected_numbered:
                 self.assertIn(svc, p1_body_lines)
             for ln in p1_body_lines:
                 self.assertEqual(ln, ln.lstrip(" \t"))
@@ -494,8 +504,10 @@ class TestPdfExtractionAndGlyphs(unittest.TestCase):
             save_spooled_pages_as_pdf(page_paths, out_pdf, page_sections=sections, delete_source_paths=True)
             blocks = extract_pdf_text_blocks(out_pdf)
 
-        # Page 1 CLI header Date: suppressed because Markdown declares Date: 2026-12-20.
-        self.assertFalse(any("Date:" in ln for ln in blocks[0][0].splitlines()))
+        # Page 1 and subsequent CLI header Date: suppressed because Markdown declares Date: 2026-12-20.
+        for page_idx, pb in enumerate(blocks, start=1):
+            self.assertFalse(any("Date:" in ln for ln in pb[0].splitlines()), f"Header Date leaked on page {page_idx}")
+            self.assertIn("Rendered: 2026-12-26", pb[2].splitlines())
 
         all_body_lines = []
         for pb in blocks:
@@ -503,19 +515,20 @@ class TestPdfExtractionAndGlyphs(unittest.TestCase):
         body_text = "\n".join(all_body_lines)
 
         # Fence labels must never appear in body text lines (standalone or trailing on list items).
-        for fence_lbl in ("java", "jsp", "rjsp", "text", "diagram", "mindmap"):
+        for fence_lbl in ("java", "jsp", "rjsp", "html", "text", "diagram", "mindmap"):
             self.assertNotIn(fence_lbl, [ln.strip() for ln in all_body_lines])
-        self.assertIn("(2) Rjsp snippet", all_body_lines)
+        self.assertIn("2. Rjsp snippet", all_body_lines)
         self.assertNotIn("rjsp", [ln.strip().lower() for ln in all_body_lines])
 
-        # Numbered list markers 1..12 stay clean with zero checkbox glyph substitutions.
+        # Explicit numbered list markers 1..12 stay literal (never mutated into circled digits or checkboxes).
         self.assertNotIn("☑", body_text)
         self.assertNotIn("☒", body_text)
+        self.assertNotIn("☐", body_text)
         for expected in (
-            "(1) Entity Mapping",
-            "(2) Rjsp snippet",
-            "(7) Seventh item",
-            "(8) Eighth item",
+            "1. Entity Mapping",
+            "2. Rjsp snippet",
+            "7. Seventh item",
+            "8. Eighth item",
             "9. Ninth item",
             "10. Tenth item",
             "11. Eleventh item",
@@ -534,6 +547,81 @@ class TestPdfExtractionAndGlyphs(unittest.TestCase):
             self.assertIn(literal, all_body_lines, f"Missing literal token in PDF 3 Tr text: {literal!r}")
         unwrapped_body = " ".join(ln.strip() for ln in all_body_lines)
         self.assertIn("public class User { <%= user.getName() %> }", unwrapped_body)
+
+    def test_fence_badges_suppressed_keep_together_and_jsp_tags_protected(self) -> None:
+        # 1) Explicit numbered items keep circled=False; literal ①–③ stay circled=True.
+        parsed_lists = parse_markdown("1. One\n2. Two\n3. Three\n\n① First\n② Second\n")
+        num_items = [b for b in parsed_lists if hasattr(b, "number")]
+        self.assertEqual([(b.number, b.circled) for b in num_items], [(1, False), (2, False), (3, False), (1, True), (2, True)])
+
+        # 2) Escaped/unescaped JSP tags and underscore methods stay intact without soft hyphens or mangling.
+        jsp_line = (
+            "Directives use *\\<%@ page isThreadSafe=\"true\" %\\>* while "
+            "\u00ad*\\_jspService()* calls _jspService() alongside jspInit(), "
+            "setMaxInactiveInterval(), <%= myAge %>, <%! int c = 0; %>, and <% out.print(c); %>."
+        )
+        blocks = parse_markdown(jsp_line)
+        joined = "".join(s.text for s in blocks[0].spans)
+        self.assertNotIn("\u00ad", joined)
+        self.assertNotIn(r"\<", joined)
+        self.assertNotIn(r"\>", joined)
+        for token in (
+            '<%@ page isThreadSafe="true" %>',
+            "_jspService()",
+            "jspInit()",
+            "setMaxInactiveInterval()",
+            "<%= myAge %>",
+            "<%! int c = 0; %>",
+            "<% out.print(c); %>",
+        ):
+            self.assertIn(token, joined, f"JSP token mangled: {token!r} not in {joined!r}")
+        # Two _jspService() occurrences on the same line must not turn the text between them italic.
+        self.assertFalse(any("calls" in s.text and s.italic for s in blocks[0].spans))
+
+        # 3) Atomic JSP tag wrapping never splits <%= myAge %> or <%! int c = 0; %> across lines.
+        cfg = RenderConfig(font_slot="blend", font_mode="element", ink_preset="dark_gel", paper_preset="ruled", seed=9, offline=True)
+        r = HandwritingRenderer(cfg)
+        wrap_spans = parse_markdown("A long prefix phrase pushing tags near margin <%= myAge %> and <%! int c = 0; %>.")[0].spans
+        wrapped_lines = ["".join(s.text for s in ln) for ln in r._wrap_spans(wrap_spans, max_width=760.0, base_font=r.body_font)]
+        for atomic_tag in ("<%= myAge %>", "<%! int c = 0; %>"):
+            self.assertTrue(any(atomic_tag in ln for ln in wrapped_lines), f"Tag broke across lines: {wrapped_lines}")
+
+        # 4) Fence-language labels (jsp, rjsp, java, html, text, diagram, mindmap) never render badge pills.
+        from src.renderer import _SUPPRESSED_FENCE_LABELS
+        for lang in ("jsp", "rjsp", "java", "html", "text", "diagram", "mindmap"):
+            self.assertIn(lang, _SUPPRESSED_FENCE_LABELS)
+
+        # 5) Short JSP directive heading + code block and short callout stay together across page breaks.
+        filler = "\n\n".join(f"Filler paragraph {i:02d} explaining servlet dispatch." for i in range(1, 21))
+        cohesion_md = (
+            f"{filler}\n\n"
+            "## JSP Directives\n\n"
+            "```jsp\n"
+            '<%@ page session="true" isThreadSafe="true" %>\n'
+            '<%@ include file="header.jsp" %>\n'
+            '<%@ taglib prefix="c" uri="jakarta.tags.core" %>\n'
+            "```\n\n"
+            "> Note: Line 1 of directive callout.\n"
+            "> Line 2 of directive callout.\n"
+            "> Line 3 of directive callout.\n"
+            "> Line 4 of directive callout.\n"
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            r2 = HandwritingRenderer(cfg)
+            _, secs = r2.render_blocks_to_spool(parse_markdown(cohesion_md), Path(tmp))
+        self.assertGreaterEqual(len(r2._code_block_placements), 1)
+        code_place = r2._code_block_placements[0]
+        self.assertEqual(code_place["chunks"], 1, f"Short JSP directive block split across pages: {code_place}")
+        # Heading "JSP Directives" must sit on the same page as the code block (never stranded on page 1).
+        target_pg = code_place["pages"][0]
+        self.assertTrue(any("JSP Directives" in ln for ln in secs[target_pg - 1].body))
+        # Multi-line callout must not split mid-callout when it fits on one page.
+        callout_pages = [
+            idx for idx, s in enumerate(secs, start=1) if any("Line 1 of directive callout." in ln for ln in s.body)
+        ]
+        self.assertEqual(len(callout_pages), 1)
+        c_body = " ".join(ln.strip() for ln in secs[callout_pages[0] - 1].body)
+        self.assertIn("Line 4 of directive callout.", c_body)
 
 
 if __name__ == "__main__":

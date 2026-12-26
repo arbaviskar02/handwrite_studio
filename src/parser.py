@@ -42,6 +42,7 @@ CIRCLE_OPEN_TAG = "[circle]"
 CIRCLE_CLOSE_TAG = "[/circle]"
 UNDERLINE_OPEN_RE = re.compile(r"<u>", re.IGNORECASE)
 UNDERLINE_CLOSE_RE = re.compile(r"</u>", re.IGNORECASE)
+_UNDERSCORE_METHOD_RE = re.compile(r"_[A-Za-z][A-Za-z0-9_]*\(\)")
 
 CIRCLED_DIGIT_MAP = {
     "①": 1,
@@ -221,8 +222,38 @@ def _parse_inline_recursive(
             buf.clear()
 
     while i < n:
+        # Strip invisible soft hyphens (e.g., before *\_jspService()* in exported notes).
+        if text[i] == "\u00ad":
+            i += 1
+            continue
+
+        # Preserve escaped JSP scriptlets/expressions (\<%@ ... %\>, \<%= ... %>, etc.) verbatim.
+        if text.startswith(r"\<%", i):
+            end_jsp = text.find("%>", i + 3)
+            esc_end = text.find(r"%\>", i + 3)
+            if esc_end != -1 and (end_jsp == -1 or esc_end < end_jsp):
+                raw_tag = text[i : esc_end + 3]
+                next_i = esc_end + 3
+            elif end_jsp != -1:
+                raw_tag = text[i : end_jsp + 2]
+                next_i = end_jsp + 2
+            else:
+                raw_tag = ""
+                next_i = i
+            if raw_tag:
+                clean_tag = (
+                    raw_tag.replace(r"\<", "<")
+                    .replace(r"\>", ">")
+                    .replace(r"\%", "%")
+                    .replace(r"\=", "=")
+                    .replace(r"\_", "_")
+                )
+                buf.append(clean_tag)
+                i = next_i
+                continue
+
         # Escaped punctuation marker (never strip backslashes inside code spans).
-        if text[i] == "\\" and i + 1 < n and text[i + 1] in r"\`*_{}[]()#+-.!~=|":
+        if text[i] == "\\" and i + 1 < n and text[i + 1] in r"\`*_{}[]()#+-.!~=|<>%":
             buf.append(text[i + 1])
             i += 2
             continue
@@ -309,12 +340,25 @@ def _parse_inline_recursive(
                 i = close_match.end()
                 continue
 
-        # Preserve JSP scriptlets/expressions (<%= ... %>, <% ... %>) and angle-bracket tags literally!
+        # Preserve JSP scriptlets/expressions/declarations/directives (<%= ... %>, <%! ... %>, <%@ ... %>, <% ... %>) literally!
         if text.startswith("<%", i):
             end_jsp = text.find("%>", i + 2)
-            if end_jsp != -1:
+            esc_end = text.find(r"%\>", i + 2)
+            if end_jsp != -1 and (esc_end == -1 or end_jsp < esc_end):
                 buf.append(text[i : end_jsp + 2])
                 i = end_jsp + 2
+                continue
+            if esc_end != -1:
+                clean_tag = (
+                    text[i : esc_end + 3]
+                    .replace(r"\<", "<")
+                    .replace(r"\>", ">")
+                    .replace(r"\%", "%")
+                    .replace(r"\=", "=")
+                    .replace(r"\_", "_")
+                )
+                buf.append(clean_tag)
+                i = esc_end + 3
                 continue
         if text[i] == "<" and i + 1 < n and (text[i + 1].isalpha() or text[i + 1] in "/!?:"):
             # Do not swallow unmatched '<' comparisons; only preserve balanced tag tokens.
@@ -384,6 +428,15 @@ def _parse_inline_recursive(
                 i = end + 2
                 continue
 
+        # Protect leading-underscore Java/JSP method tokens like _jspService() from italic pairing,
+        # while still allowing balanced Markdown italics such as _service()_ / _init()_.
+        if text[i] == "_" and (i == 0 or not text[i - 1].isalnum()):
+            m_method = _UNDERSCORE_METHOD_RE.match(text, i)
+            if m_method and not (m_method.end() < n and text[m_method.end()] == "_"):
+                buf.append(m_method.group(0))
+                i = m_method.end()
+                continue
+
         # Italic span *...* or _..._.
         if text[i] in ("*", "_"):
             delim = text[i]
@@ -423,8 +476,9 @@ def _parse_inline_recursive(
 
 def parse_inline(text: str) -> List[InlineSpan]:
     """Parse inline Markdown formatting while preserving literal JSP/HTML/Java tags."""
-    # Convert standard Markdown links [label](url) without harming [hl:green]...[/hl] or [circle]...[/circle].
-    cleaned = LINK_RE.sub(r"\1", text)
+    # Strip invisible soft hyphens and convert standard Markdown links [label](url)
+    # without harming [hl:green]...[/hl] or [circle]...[/circle].
+    cleaned = LINK_RE.sub(r"\1", text.replace("\u00ad", ""))
     return _parse_inline_recursive(cleaned)
 
 
@@ -525,7 +579,7 @@ def _starts_structural_block(line: str) -> bool:
 
 
 def _is_bare_fence_label_before_fence(lines: List[str], idx: int) -> bool:
-    """Return True if ``lines[idx]`` is a standalone fence label right before an unlabeled fence."""
+    """Return True if ``lines[idx]`` is a standalone fence label right before a fence."""
     if not _BARE_FENCE_LABEL_RE.match(lines[idx]):
         return False
     look_idx = idx + 1
@@ -534,8 +588,7 @@ def _is_bare_fence_label_before_fence(lines: List[str], idx: int) -> bool:
         look_idx += 1
     if look_idx >= n:
         return False
-    next_fence = FENCE_RE.match(lines[look_idx])
-    return bool(next_fence and not _normalize_fence_language(next_fence.group(2)))
+    return bool(FENCE_RE.match(lines[look_idx]))
 
 
 def _dedent_fence_lines(code_lines: List[str], fence_line: str) -> List[str]:
@@ -558,7 +611,7 @@ def _dedent_fence_lines(code_lines: List[str], fence_line: str) -> List[str]:
 
 def parse_markdown(text: str) -> List[Block]:
     """Parse Markdown or plain-text notes into structured layout blocks."""
-    lines = text.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+    lines = text.replace("\u00ad", "").replace("\r\n", "\n").replace("\r", "\n").split("\n")
     blocks: List[Block] = []
     i = 0
     n = len(lines)
@@ -589,8 +642,8 @@ def parse_markdown(text: str) -> List[Block]:
             i += 1
             continue
 
-        # Consume standalone fence label lines (e.g. 'text', 'java', '- java', 'jsp', 'rjsp', 'xml', 'diagram', 'mindmap')
-        # immediately preceding an unlabeled opening fence so they never render as body text.
+        # Consume standalone fence label lines (e.g. 'text', 'java', '- java', 'jsp', 'rjsp', 'html', 'xml', 'diagram', 'mindmap')
+        # immediately preceding an opening fence so they never render as body text.
         bare_label_match = _BARE_FENCE_LABEL_RE.match(line)
         if bare_label_match:
             look_idx = i + 1
@@ -598,13 +651,14 @@ def parse_markdown(text: str) -> List[Block]:
                 look_idx += 1
             if look_idx < n:
                 next_fence = FENCE_RE.match(lines[look_idx])
-                if next_fence and not _normalize_fence_language(next_fence.group(2)):
+                if next_fence:
                     flush_paragraph()
                     fence_line = lines[look_idx]
                     fence_marker = next_fence.group(1)
                     fence_char = fence_marker[0]
                     fence_len = len(fence_marker)
-                    language = bare_label_match.group(1).lower()
+                    fence_lang = _normalize_fence_language(next_fence.group(2))
+                    language = fence_lang or bare_label_match.group(1).lower()
                     code_lines: List[str] = []
                     i = look_idx + 1
                     while i < n:
@@ -733,7 +787,7 @@ def parse_markdown(text: str) -> List[Block]:
             blocks.append(BulletItemBlock(spans=parse_inline(" ".join(item_lines)), indent=indent, marker=marker))
             continue
 
-        # Ordered numbered list (1., 2., ..., N.).
+        # Ordered numbered list (1., 2., ..., N.) — keep explicit digits (never mutate into circled glyphs).
         num_match = NUMBERED_RE.match(line)
         if num_match:
             flush_paragraph()
@@ -752,7 +806,7 @@ def parse_markdown(text: str) -> List[Block]:
                     number=number,
                     spans=parse_inline(" ".join(item_lines)),
                     indent=indent,
-                    circled=(1 <= number <= 8),
+                    circled=False,
                 )
             )
             continue

@@ -44,6 +44,10 @@ from .physics import HandwritingPhysics
 from .pdf_builder import PageTextSections, normalize_text_line
 
 _DATE_PREFIX_RE = re.compile(r"^\s*date\s*:\s*", re.IGNORECASE)
+_SUPPRESSED_FENCE_LABELS = frozenset(
+    {"", "text", "txt", "plain", "jsp", "rjsp", "java", "html", "diagram", "mindmap", "flow", "flowchart", "ascii"}
+)
+_JSP_INLINE_TAG_RE = re.compile(r"<%[=!@]?(?:(?!%>).){0,44}%>")
 MAX_PAGES_PER_DOC = 250
 
 
@@ -261,6 +265,7 @@ class HandwritingRenderer:
         self._completed_page_sections: List[PageTextSections] = []
         self._spool_single_pass: bool = False
         self._active_block_type: str = "init"
+        self._next_block_reserve_px: float = 0.0
 
         # Bounded per-renderer font memoization to avoid per-glyph font_manager.load() calls.
         self._max_dynamic_font_cache = 32
@@ -466,7 +471,8 @@ class HandwritingRenderer:
             )
 
         clean_date = _normalize_date_text(self.config.date_text)
-        show_date = bool(clean_date) and not (self._page_count == 0 and getattr(self, "_suppress_page1_date", False))
+        # Keep document's own Date: intact and avoid injecting a conflicting CLI Date: in headers.
+        show_date = bool(clean_date) and not getattr(self, "_suppress_page1_date", False)
         if show_date and clean_date:
             date_label = f"Date: {clean_date}"
             date_w = self._measure_text(date_label, self.meta_font)
@@ -517,6 +523,7 @@ class HandwritingRenderer:
         self.physics.draw_hand_line(ink_draw, self.layout.left_px, rule_y, self.layout.right_px, rule_y, rule_col, width=2, amplitude=0.6)
 
         left_label = self.config.footer_text or self.config.title or ""
+        left_end = self.layout.left_px
         if left_label:
             self._draw_styled_run(
                 page,
@@ -528,15 +535,22 @@ class HandwritingRenderer:
                 disable_jitter=True,
                 text_target=page.footer_lines,
             )
+            left_end = self.layout.left_px + self._measure_text(left_label, self.meta_font)
+
+        page_label = f"Page {page_num} of {total_pages}"
+        pw = self._measure_text(page_label, self.meta_font)
+        right_start = self.layout.right_px - pw
 
         clean_date = _normalize_date_text(self.config.date_text)
         if clean_date:
-            dw = self._measure_text(clean_date, self.meta_font)
+            # Label footer export date explicitly so it never conflicts with the document's note Date:.
+            footer_date_label = f"Rendered: {clean_date}"
+            dw = self._measure_text(footer_date_label, self.meta_font)
             cx = (self.layout.left_px + self.layout.right_px - dw) / 2.0
-            if not left_label or cx > self.layout.left_px + self._measure_text(left_label, self.meta_font) + 40.0:
+            if (not left_label or cx > left_end + 40.0) and cx + dw < right_start - 40.0:
                 self._draw_styled_run(
                     page,
-                    spans=[InlineSpan(text=clean_date)],
+                    spans=[InlineSpan(text=footer_date_label)],
                     start_x=cx,
                     baseline_y=footer_baseline,
                     font=self.meta_font,
@@ -545,12 +559,10 @@ class HandwritingRenderer:
                     text_target=page.footer_lines,
                 )
 
-        page_label = f"Page {page_num} of {total_pages}"
-        pw = self._measure_text(page_label, self.meta_font)
         self._draw_styled_run(
             page,
             spans=[InlineSpan(text=page_label)],
-            start_x=self.layout.right_px - pw,
+            start_x=right_start,
             baseline_y=footer_baseline,
             font=self.meta_font,
             alpha_scale=0.80,
@@ -571,7 +583,22 @@ class HandwritingRenderer:
             if not span.text:
                 continue
             buf: List[str] = []
-            for ch in span.text:
+            text = span.text
+            i = 0
+            n = len(text)
+            while i < n:
+                # Keep short JSP tags (<%= ... %>, <%! ... %>, <%@ ... %>, <% ... %>) atomic
+                # so line wrapping never splits opening/closing delimiters across lines.
+                if text.startswith("<%", i):
+                    m_jsp = _JSP_INLINE_TAG_RE.match(text, i)
+                    if m_jsp:
+                        if buf:
+                            current_word.append(WordFragment("".join(buf), span))
+                            buf.clear()
+                        current_word.append(WordFragment(m_jsp.group(0), span))
+                        i = m_jsp.end()
+                        continue
+                ch = text[i]
                 if ch.isspace():
                     if buf:
                         current_word.append(WordFragment("".join(buf), span))
@@ -580,6 +607,7 @@ class HandwritingRenderer:
                     tokens.append([WordFragment(" ", span)])
                 else:
                     buf.append(ch)
+                i += 1
             if buf:
                 current_word.append(WordFragment("".join(buf), span))
         flush_word()
@@ -908,7 +936,11 @@ class HandwritingRenderer:
             rgb_override = None
 
         wrapped = self._wrap_spans(block.spans, self.layout.content_width_px, font)
-        needed = (len(wrapped) + extra_top + extra_bottom) * lh
+        needed = (len(wrapped) + extra_top + extra_bottom) * lh + self._next_block_reserve_px
+        safe_first_y = max(self.layout.first_line_px, self.layout.header_line_px + self.body_font.size * 1.45)
+        full_page_capacity = self.layout.bottom_px - (safe_first_y - lh * 0.40)
+        if needed > full_page_capacity:
+            needed = (len(wrapped) + extra_top + extra_bottom) * lh
         page = self._ensure_space(needed)
         if page.line_index > 0:
             self._advance_lines(page, extra_top)
@@ -970,9 +1002,18 @@ class HandwritingRenderer:
         self._advance_lines(page, extra_bottom)
 
     def _render_paragraph(self, block: ParagraphBlock) -> None:
+        lh = self.layout.line_height_px
         wrapped = self._wrap_spans(block.spans, self.layout.content_width_px, self.body_font)
+        plain = "".join(s.text for s in block.spans)
+        is_jsp_directive = any(tok in plain for tok in ("<%", "%>", "<jsp:"))
+        if wrapped and (len(wrapped) <= 2 or (is_jsp_directive and len(wrapped) <= 8)):
+            safe_first_y = max(self.layout.first_line_px, self.layout.header_line_px + self.body_font.size * 1.45)
+            full_page_capacity = self.layout.bottom_px - (safe_first_y - lh * 0.40)
+            needed_h = len(wrapped) * lh
+            if needed_h <= full_page_capacity:
+                self._ensure_space(needed_h)
         for line_spans in wrapped:
-            page = self._ensure_space(self.layout.line_height_px * 0.45)
+            page = self._ensure_space(lh * 0.45)
             start_x = self.layout.left_px + self.physics.line_left_offset(page.line_index)
             self._draw_styled_run(page, line_spans, start_x=start_x, baseline_y=page.cursor_y, font=self.body_font)
             self._advance_lines(page, 1.0)
@@ -1187,12 +1228,12 @@ class HandwritingRenderer:
         full_box_h = pad_top + pad_bottom + len(code_lines) * code_step
 
         page = self._current_page()
-        if full_box_h <= full_page_capacity and page.line_index > 0:
-            if (page.cursor_y - lh * 0.40) + full_box_h > self.layout.bottom_px:
+        if full_box_h + lh * 0.15 <= full_page_capacity and page.line_index > 0:
+            if (page.cursor_y - lh * 0.40) + full_box_h + lh * 0.15 > self.layout.bottom_px:
                 page = self._new_page()
 
-        # Display badge only for meaningful code languages (never emit bare 'text' noise).
-        display_lang = "" if raw_lang.lower() in ("", "text", "txt", "plain") else raw_lang
+        # Strip fence-language labels (jsp, rjsp, java, html, text, diagram, mindmap, etc.) from rendered output.
+        display_lang = "" if raw_lang.lower() in _SUPPRESSED_FENCE_LABELS else raw_lang
 
         remaining = list(code_lines)
         first_chunk = True
@@ -1207,7 +1248,7 @@ class HandwritingRenderer:
             ):
                 chunk_rows = remaining
                 remaining = []
-            elif max_rows_here < 2 and page.line_index > 0:
+            elif max_rows_here < 4 and page.line_index > 0:
                 page = self._new_page()
                 avail_h = self.layout.bottom_px - (page.cursor_y - lh * 0.40)
                 max_rows_here = max(2, int((avail_h - pad_top - pad_bottom) // code_step))
@@ -1313,7 +1354,10 @@ class HandwritingRenderer:
             all_lines.append(([InlineSpan(text=block.label, bold=True)], False))
 
         total_h = max(1, len(all_lines)) * lh
-        page = self._ensure_space(min(total_h, lh * 3.0))
+        safe_first_y = max(self.layout.first_line_px, self.layout.header_line_px + self.body_font.size * 1.45)
+        full_page_capacity = self.layout.bottom_px - (safe_first_y - lh * 0.40)
+        keep_h = total_h if total_h <= full_page_capacity else min(total_h, lh * 4.0)
+        page = self._ensure_space(keep_h)
         start_line_y = page.cursor_y - q_font.size * 0.72
         accent_rgb = RED_HEADING_RGB if block.kind in ("important", "warning", "caution") else self.ink.rgb
         accent_col = (accent_rgb[0], accent_rgb[1], accent_rgb[2], min(240, self.ink.base_alpha))
@@ -1683,6 +1727,30 @@ class HandwritingRenderer:
         self._completed_page_sections = list(final_sections)
         return final_paths, final_sections
 
+    def _estimate_next_block_reserve(self, next_block: Optional[Block]) -> float:
+        """Reserve space below a heading so it does not strand above a short code/callout block."""
+        lh = self.layout.line_height_px
+        if next_block is None:
+            return 0.0
+        if isinstance(next_block, CodeBlock):
+            code_step = max(lh * 0.78, self.mono_font.size * 1.48)
+            box_x0 = self.layout.left_px + 30.0
+            box_x1 = self.layout.right_px - 18.0
+            inner_w = max(200.0, (box_x1 - box_x0) - 60.0)
+            char_w = max(8.0, self._measure_text("M", self.mono_font))
+            max_chars = max(18, int(inner_w // char_w))
+            code_lines = self._wrap_code_lines(next_block.code, max_chars)
+            est_h = 30.0 + 34.0 + len(code_lines) * code_step + lh * 0.35
+            return est_h if len(code_lines) <= 14 else lh * 4.0
+        if isinstance(next_block, CalloutBlock):
+            max_w = max(220.0, self.layout.right_px - (self.layout.left_px + 62.0) - 10.0)
+            line_cnt = 0
+            for p_idx, para in enumerate(next_block.paragraphs):
+                spans = ([InlineSpan(text=f"{next_block.label} ", bold=True)] + list(para)) if (p_idx == 0 and next_block.label) else list(para)
+                line_cnt += len(self._wrap_spans(spans, max_w, self.quote_font))
+            return max(lh * 2.0, min(line_cnt, 10) * lh + lh * 0.38)
+        return lh * 2.0
+
     def render_blocks_to_spool(
         self,
         blocks: Sequence[Block],
@@ -1703,14 +1771,18 @@ class HandwritingRenderer:
         self._heading_underlines: List[Dict[str, object]] = []
         self._code_block_placements: List[Dict[str, object]] = []
         self._image_placements: List[Dict[str, object]] = []
+        self._next_block_reserve_px = 0.0
         clean_date = _normalize_date_text(self.config.date_text)
         self._suppress_page1_date = _doc_has_matching_header_date(blocks, clean_date)
 
         try:
             self._active_block_type = "init"
             self._new_page()
-            for block in blocks:
+            total_blocks = len(blocks)
+            for b_idx, block in enumerate(blocks):
                 self._active_block_type = type(block).__name__
+                next_blk = blocks[b_idx + 1] if b_idx + 1 < total_blocks else None
+                self._next_block_reserve_px = self._estimate_next_block_reserve(next_blk) if isinstance(block, HeadingBlock) else 0.0
                 if isinstance(block, HeadingBlock):
                     self._render_heading(block)
                 elif isinstance(block, ParagraphBlock):
@@ -1733,6 +1805,7 @@ class HandwritingRenderer:
             self._flush_active_page()
             final_paths, page_sections = self._finalize_spooled_pages(target_dir)
         finally:
+            self._next_block_reserve_px = 0.0
             self._active_block_type = "idle"
             if self._active_page is not None:
                 _close_page_canvas(self._active_page)
