@@ -150,7 +150,7 @@ def render_text_to_pdf(
         print(f"[fonts] {renderer.body_rf.fallback_reason}", file=sys.stderr)
     elif renderer.used_cursive_fallback:
         print("[fonts] Dancing Script unavailable; using Kalam fallback.", file=sys.stderr)
-    pages, page_texts = renderer.render_blocks_with_text(blocks)
+    pages, page_sections = renderer.render_blocks_with_sections(blocks)
     if preview_png is not None and pages:
         png_dest = Path(preview_png).expanduser().resolve()
         png_dest.parent.mkdir(parents=True, exist_ok=True)
@@ -160,7 +160,7 @@ def render_text_to_pdf(
         pages,
         output_path=output_path,
         title=config.title or output_path.stem,
-        page_texts=page_texts,
+        page_sections=page_sections,
     )
 
 

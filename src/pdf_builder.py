@@ -6,8 +6,9 @@ import base64
 import io
 import re
 import zlib
+from dataclasses import dataclass, field
 from pathlib import Path
-from typing import List, Optional, Sequence, Union
+from typing import List, Optional, Sequence, Tuple, Union
 
 from PIL import Image
 from reportlab.lib.pagesizes import A4
@@ -16,15 +17,19 @@ from reportlab.pdfgen import canvas
 
 from .paper import PaperLayout, normalize_paper_preset
 
+_CIRCLED_MAP = {
+    "①": "1",
+    "②": "2",
+    "③": "3",
+    "④": "4",
+    "⑤": "5",
+    "⑥": "6",
+    "⑦": "7",
+    "⑧": "8",
+}
+
 _ASCII_SUBS = {
-    "①": "(1)",
-    "②": "(2)",
-    "③": "(3)",
-    "④": "(4)",
-    "⑤": "(5)",
-    "⑥": "(6)",
-    "⑦": "(7)",
-    "⑧": "(8)",
+    **{k: f"({v})" for k, v in _CIRCLED_MAP.items()},
     "—": "-",
     "–": "-",
     "‘": "'",
@@ -36,12 +41,32 @@ _ASCII_SUBS = {
     "\u00a0": " ",
 }
 
+_CIRCLED_SPACE_RE = re.compile(r"\(([1-8])\)(?:[ \t]+(?=\S)|(?=[A-Za-z0-9_]))")
+_LEADING_LIST_MARKER_RE = re.compile(r"^[ \t]*(\([1-8]\)|[1-9][0-9]*\.)[ \t]*")
 _STREAM_RE = re.compile(rb"<<(?P<dict>.*?)>>\s*stream\r?\n(?P<data>.*?)\r?\n?endstream", re.S)
 _TJ_LITERAL_RE = re.compile(rb"\((?:\\.|[^\\()])*\)\s*Tj")
+_BT_BLOCK_RE = re.compile(rb"\bBT\b(.*?)\bET\b", re.S)
 
 
-def _normalize_for_pdf_text_layer(text: str) -> str:
-    """Map typographic Unicode symbols cleanly to WinAnsi-safe text without dropping JSP syntax."""
+@dataclass(frozen=True)
+class PageTextSections:
+    """Spatially separated invisible text regions matching visual header, body, and footer bands."""
+
+    header: List[str] = field(default_factory=list)
+    body: List[str] = field(default_factory=list)
+    footer: List[str] = field(default_factory=list)
+
+    def combined_text(self) -> str:
+        """Return a clean top-to-bottom plain-text representation of the page."""
+        sections = [
+            "\n".join(line for line in group if line.strip())
+            for group in (self.header, self.body, self.footer)
+        ]
+        return "\n".join(sec for sec in sections if sec)
+
+
+def normalize_text_line(text: str, strip_leading: bool = True) -> str:
+    """Normalize circled list markers and whitespace for clean invisible text extraction."""
     out: List[str] = []
     for ch in text:
         if ch in _ASCII_SUBS:
@@ -50,24 +75,73 @@ def _normalize_for_pdf_text_layer(text: str) -> str:
             out.append(ch)
         else:
             out.append("?")
-    return "".join(out)
+    normalized = "".join(out)
+    if strip_leading:
+        normalized = normalized.lstrip(" \t")
+    # Ensure circled markers ①–⑧ -> (1)–(8) have exactly one space before following item text
+    # while keeping slash pairs like ①/② -> (1)/(2) intact.
+    normalized = _CIRCLED_SPACE_RE.sub(r"(\1) ", normalized)
+    if strip_leading:
+        m = _LEADING_LIST_MARKER_RE.match(normalized)
+        if m and m.end() < len(normalized) and normalized[m.end()] != "/":
+            normalized = f"{m.group(1)} {normalized[m.end():].lstrip(' \t')}"
+    return normalized.rstrip(" \t\r\n")
+
+
+def _normalize_for_pdf_text_layer(text: str, strip_leading: bool = True) -> str:
+    """Backward-compatible wrapper around :func:`normalize_text_line`."""
+    return normalize_text_line(text, strip_leading=strip_leading)
+
+
+def _write_text_block(
+    pdf: canvas.Canvas,
+    lines: Sequence[str],
+    x_pt: float,
+    y_top_pt: float,
+    font_size: float = 7.0,
+    leading: float = 9.0,
+    strip_leading: bool = True,
+) -> None:
+    cleaned: List[str] = []
+    for raw_line in lines:
+        safe_line = normalize_text_line(raw_line, strip_leading=strip_leading)
+        if safe_line.strip():
+            for idx in range(0, len(safe_line), 160):
+                cleaned.append(safe_line[idx : idx + 160])
+    if not cleaned:
+        return
+    text_obj = pdf.beginText(x_pt, y_top_pt)
+    text_obj.setTextRenderMode(3)  # Invisible — neither filled nor stroked visually.
+    text_obj.setFont("Helvetica", font_size)
+    text_obj.setLeading(leading)
+    for line in cleaned:
+        text_obj.textLine(line)
+    pdf.drawText(text_obj)
+
+
+def _draw_invisible_text_sections(
+    pdf: canvas.Canvas,
+    sections: PageTextSections,
+    page_h_pt: float,
+) -> None:
+    """Embed header, body, and footer as distinct BT...ET blocks aligned to their visual bands."""
+    # Running header zone (top band).
+    _write_text_block(pdf, sections.header, x_pt=28.0, y_top_pt=page_h_pt - 24.0, font_size=7.0, leading=8.5, strip_leading=True)
+    # Body content zone — cleanly separated below header rule so readers never merge them.
+    _write_text_block(pdf, sections.body, x_pt=28.0, y_top_pt=page_h_pt - 92.0, font_size=7.0, leading=8.8, strip_leading=False)
+    # Footer zone (bottom band).
+    if sections.footer:
+        footer_count = len([ln for ln in sections.footer if ln.strip()])
+        footer_y = max(18.0, 18.0 + max(0, footer_count - 1) * 8.5)
+        _write_text_block(pdf, sections.footer, x_pt=28.0, y_top_pt=footer_y, font_size=6.8, leading=8.5, strip_leading=True)
 
 
 def _draw_invisible_text_layer(pdf: canvas.Canvas, page_text: str, page_h_pt: float) -> None:
     """Embed a 100% invisible (render mode 3) searchable/extractable text layer on the current page."""
     if not page_text.strip():
         return
-    text_obj = pdf.beginText(24, page_h_pt - 24)
-    text_obj.setTextRenderMode(3)  # Invisible — neither filled nor stroked visually.
-    text_obj.setFont("Helvetica", 7)
-    text_obj.setLeading(9)
-    for raw_line in page_text.splitlines():
-        safe_line = _normalize_for_pdf_text_layer(raw_line)
-        if safe_line.strip():
-            # Wrap long invisible lines defensively so coordinates remain valid on A4.
-            for idx in range(0, len(safe_line), 160):
-                text_obj.textLine(safe_line[idx : idx + 160])
-    pdf.drawText(text_obj)
+    raw_lines = [ln for ln in page_text.splitlines() if ln.strip()]
+    _write_text_block(pdf, raw_lines, x_pt=28.0, y_top_pt=page_h_pt - 24.0, font_size=7.0, leading=9.0, strip_leading=True)
 
 
 def _encode_page_image(page: Image.Image) -> io.BytesIO:
@@ -89,6 +163,7 @@ def _build_pdf_into_canvas(
     pdf: canvas.Canvas,
     pages: Sequence[Image.Image],
     page_texts: Optional[Sequence[str]] = None,
+    page_sections: Optional[Sequence[PageTextSections]] = None,
 ) -> None:
     page_w_pt, page_h_pt = A4
     for idx, page in enumerate(pages):
@@ -101,7 +176,9 @@ def _build_pdf_into_canvas(
             height=page_h_pt,
             preserveAspectRatio=False,
         )
-        if page_texts is not None and idx < len(page_texts):
+        if page_sections is not None and idx < len(page_sections):
+            _draw_invisible_text_sections(pdf, page_sections[idx], page_h_pt)
+        elif page_texts is not None and idx < len(page_texts):
             _draw_invisible_text_layer(pdf, page_texts[idx], page_h_pt)
         pdf.showPage()
 
@@ -113,6 +190,7 @@ def save_images_as_pdf(
     subject: str = "Handwritten notes rendered by handwrite_studio (A4 @ 300 DPI)",
     author: str = "handwrite_studio",
     page_texts: Optional[Sequence[str]] = None,
+    page_sections: Optional[Sequence[PageTextSections]] = None,
 ) -> Path:
     """Embed one or more RGB PIL images onto exact physical A4 PDF pages."""
     if not pages:
@@ -126,7 +204,7 @@ def save_images_as_pdf(
     pdf.setAuthor(author)
     pdf.setSubject(subject)
     pdf.setCreator("handwrite_studio studio PDF builder")
-    _build_pdf_into_canvas(pdf, pages, page_texts=page_texts)
+    _build_pdf_into_canvas(pdf, pages, page_texts=page_texts, page_sections=page_sections)
     pdf.save()
     return dest
 
@@ -137,6 +215,7 @@ def assemble_pdf_bytes(
     subject: str = "Handwritten notes rendered by handwrite_studio (A4 @ 300 DPI)",
     author: str = "handwrite_studio",
     page_texts: Optional[Sequence[str]] = None,
+    page_sections: Optional[Sequence[PageTextSections]] = None,
 ) -> bytes:
     """Assemble rendered A4 page images into an in-memory PDF (used by ``preview_app.py``)."""
     if not pages:
@@ -148,7 +227,7 @@ def assemble_pdf_bytes(
     pdf.setAuthor(author)
     pdf.setSubject(subject)
     pdf.setCreator("handwrite_studio preview UI")
-    _build_pdf_into_canvas(pdf, pages, page_texts=page_texts)
+    _build_pdf_into_canvas(pdf, pages, page_texts=page_texts, page_sections=page_sections)
     pdf.save()
     return out_buf.getvalue()
 
@@ -182,10 +261,10 @@ def _unescape_pdf_literal(raw_bytes: bytes) -> str:
     return out.decode("cp1252", errors="replace")
 
 
-def extract_pdf_text(source: Union[Path, bytes]) -> List[str]:
-    """Extract text strings from ReportLab/FlateDecode/ASCII85 content streams without external deps."""
+def extract_pdf_text_blocks(source: Union[Path, bytes]) -> List[List[str]]:
+    """Extract per-page lists of distinct ``BT...ET`` text blocks from PDF content streams."""
     data = source.read_bytes() if isinstance(source, Path) else source
-    extracted: List[str] = []
+    pages_blocks: List[List[str]] = []
     for match in _STREAM_RE.finditer(data):
         header = match.group("dict")
         if b"/Subtype /Image" in header:
@@ -202,21 +281,34 @@ def extract_pdf_text(source: Union[Path, bytes]) -> List[str]:
             continue
         if b"Tj" not in decoded:
             continue
-        lines: List[str] = []
-        for lit_match in _TJ_LITERAL_RE.finditer(decoded):
-            token = lit_match.group(0)
-            close_idx = token.rfind(b")")
-            if close_idx > 0:
-                lines.append(_unescape_pdf_literal(token[1:close_idx]))
-        if lines:
-            extracted.append("\n".join(lines))
-    return extracted
+        blocks: List[str] = []
+        for bt_match in _BT_BLOCK_RE.finditer(decoded):
+            seg = bt_match.group(1)
+            lines: List[str] = []
+            for lit_match in _TJ_LITERAL_RE.finditer(seg):
+                token = lit_match.group(0)
+                close_idx = token.rfind(b")")
+                if close_idx > 0:
+                    lines.append(_unescape_pdf_literal(token[1:close_idx]))
+            if lines:
+                blocks.append("\n".join(lines))
+        if blocks:
+            pages_blocks.append(blocks)
+    return pages_blocks
+
+
+def extract_pdf_text(source: Union[Path, bytes]) -> List[str]:
+    """Extract text strings per page from ReportLab/FlateDecode/ASCII85 content streams."""
+    return ["\n".join(blocks) for blocks in extract_pdf_text_blocks(source)]
 
 
 __all__ = [
+    "PageTextSections",
     "PaperLayout",
     "assemble_pdf_bytes",
     "extract_pdf_text",
+    "extract_pdf_text_blocks",
     "normalize_paper_preset",
+    "normalize_text_line",
     "save_images_as_pdf",
 ]

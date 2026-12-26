@@ -35,6 +35,7 @@ from .parser import (
     TableBlock,
 )
 from .physics import HandwritingPhysics
+from .pdf_builder import PageTextSections, normalize_text_line
 
 
 @dataclass(frozen=True)
@@ -82,7 +83,9 @@ class PageCanvas:
     ink: Image.Image
     line_index: int = 0
     cursor_y: float = 0.0
+    header_lines: List[str] = field(default_factory=list)
     text_lines: List[str] = field(default_factory=list)
+    footer_lines: List[str] = field(default_factory=list)
 
 
 class HandwritingRenderer:
@@ -199,13 +202,14 @@ class HandwritingRenderer:
     def _new_page(self) -> PageCanvas:
         self.physics.reset_page()
         w, h = self.layout.width_px, self.layout.height_px
+        safe_first_y = max(self.layout.first_line_px, self.layout.header_line_px + self.body_font.size * 1.45)
         page = PageCanvas(
             base=self._base_paper_template.copy(),
             hl_multiply=Image.new("RGB", (w, h), (255, 255, 255)),
             tint=Image.new("RGBA", (w, h), (0, 0, 0, 0)),
             ink=Image.new("RGBA", (w, h), (0, 0, 0, 0)),
             line_index=0,
-            cursor_y=self.layout.first_line_px,
+            cursor_y=safe_first_y,
         )
         self._draw_page_header(page)
         self.pages.append(page)
@@ -229,12 +233,13 @@ class HandwritingRenderer:
     def _draw_page_header(self, page: PageCanvas) -> None:
         header_baseline = self.layout.header_line_px - 20.0
         reserve_right = 230.0 if self.config.page_numbers else 0.0
+        date_reserve = 340.0 if self.config.date_text else 0.0
+        max_title_w = max(200.0, self.layout.content_width_px - reserve_right - date_reserve - 24.0)
 
         if self.config.title and len(self.pages) == 0:
-            max_title_w = self.layout.content_width_px - reserve_right - 340.0
             title_font = self.header_font
             title_text = self.config.title
-            if self._measure_text(title_text, title_font) > max(200.0, max_title_w):
+            if self._measure_text(title_text, title_font) > max_title_w:
                 title_font = self.body_font
             self._draw_styled_run(
                 page,
@@ -244,15 +249,23 @@ class HandwritingRenderer:
                 font=title_font,
                 rgb_override=RED_HEADING_RGB if self.config.red_headings else None,
                 x_progress_width=max(400.0, self.layout.content_width_px),
+                text_target=page.header_lines,
             )
         elif self.config.title:
+            title_font = self.meta_font
+            title_text = self.config.title
+            if self._measure_text(title_text, title_font) > max_title_w:
+                while title_text and self._measure_text(title_text + "...", title_font) > max_title_w:
+                    title_text = title_text[:-1].rstrip()
+                title_text = f"{title_text}..." if title_text else self.config.title
             self._draw_styled_run(
                 page,
-                spans=[InlineSpan(text=self.config.title, italic=True)],
+                spans=[InlineSpan(text=title_text, italic=True)],
                 start_x=self.layout.left_px,
                 baseline_y=header_baseline,
-                font=self.meta_font,
+                font=title_font,
                 alpha_scale=0.68,
+                text_target=page.header_lines,
             )
 
         if self.config.date_text:
@@ -266,6 +279,7 @@ class HandwritingRenderer:
                 baseline_y=header_baseline,
                 font=self.meta_font,
                 alpha_scale=0.85,
+                text_target=page.header_lines,
             )
 
     def _stamp_page_number(self, page: PageCanvas, page_num: int, total_pages: int) -> None:
@@ -293,6 +307,7 @@ class HandwritingRenderer:
             baseline_y=ty if ty < header_baseline + 24 else header_baseline,
             font=self.meta_font,
             alpha_scale=0.92,
+            text_target=page.header_lines,
         )
 
     def _stamp_page_footer(self, page: PageCanvas, page_num: int, total_pages: int) -> None:
@@ -312,6 +327,7 @@ class HandwritingRenderer:
                 font=self.meta_font,
                 alpha_scale=0.72,
                 disable_jitter=True,
+                text_target=page.footer_lines,
             )
 
         if self.config.date_text:
@@ -326,6 +342,7 @@ class HandwritingRenderer:
                     font=self.meta_font,
                     alpha_scale=0.68,
                     disable_jitter=True,
+                    text_target=page.footer_lines,
                 )
 
         page_label = f"Page {page_num} of {total_pages}"
@@ -338,6 +355,7 @@ class HandwritingRenderer:
             font=self.meta_font,
             alpha_scale=0.80,
             disable_jitter=True,
+            text_target=page.footer_lines,
         )
 
     def _tokenize_words(self, spans: Sequence[InlineSpan]) -> List[List[WordFragment]]:
@@ -477,11 +495,17 @@ class HandwritingRenderer:
         alpha_scale: float = 1.0,
         disable_jitter: bool = False,
         code_mode: bool = False,
+        record_text: bool = True,
+        text_target: Optional[List[str]] = None,
+        text_prefix: str = "",
     ) -> float:
         x = start_x
-        plain_line = "".join(s.text for s in spans)
-        if plain_line.strip():
-            page.text_lines.append(plain_line)
+        if record_text:
+            plain_line = f"{text_prefix}{''.join(s.text for s in spans)}"
+            normalized_line = normalize_text_line(plain_line, strip_leading=not code_mode)
+            if normalized_line.strip():
+                target = page.text_lines if text_target is None else text_target
+                target.append(normalized_line)
         line_phase = self.physics.new_line_phase()
         line_slant = 0.0 if (disable_jitter or code_mode) else self.physics.new_line_slant_deg()
         progress_w = x_progress_width or self.layout.content_width_px
@@ -770,6 +794,7 @@ class HandwritingRenderer:
             page = self._ensure_space(self.layout.line_height_px * 0.45)
             wave = self.physics.line_left_offset(page.line_index)
             line_x = text_x_base + wave
+            marker_prefix = ""
             if idx == 0:
                 ink_draw = ImageDraw.Draw(page.ink, "RGBA")
                 num_str = str(block.number)
@@ -787,7 +812,9 @@ class HandwritingRenderer:
                         start_x=cx - nw / 2.0,
                         baseline_y=page.cursor_y - 2.0,
                         font=self.small_font,
+                        record_text=False,
                     )
+                    marker_prefix = f"({block.number}) "
                 else:
                     label = f"{num_str}."
                     nw = self._measure_text(label, self.body_font)
@@ -797,8 +824,17 @@ class HandwritingRenderer:
                         start_x=line_x - nw - 14.0,
                         baseline_y=page.cursor_y,
                         font=self.body_font,
+                        record_text=False,
                     )
-            self._draw_styled_run(page, line_spans, start_x=line_x, baseline_y=page.cursor_y, font=self.body_font)
+                    marker_prefix = f"{block.number}. "
+            self._draw_styled_run(
+                page,
+                line_spans,
+                start_x=line_x,
+                baseline_y=page.cursor_y,
+                font=self.body_font,
+                text_prefix=marker_prefix,
+            )
             self._advance_lines(page, 1.0)
 
     def _wrap_code_lines(self, code: str, max_chars: int) -> List[str]:
@@ -1112,8 +1148,8 @@ class HandwritingRenderer:
         self.physics.draw_hand_line(ink_draw, self.layout.left_px + 24, y, self.layout.right_px - 24, y, col, width=2, amplitude=1.4)
         self._advance_lines(page, 0.75)
 
-    def render_blocks_with_text(self, blocks: Sequence[Block]) -> Tuple[List[Image.Image], List[str]]:
-        """Render parsed Markdown blocks and return ``(page_images, per_page_plain_texts)``."""
+    def render_blocks_with_sections(self, blocks: Sequence[Block]) -> Tuple[List[Image.Image], List[PageTextSections]]:
+        """Render parsed Markdown blocks and return ``(page_images, per_page_text_sections)``."""
         self.pages = []
         self._new_page()
 
@@ -1137,13 +1173,19 @@ class HandwritingRenderer:
 
         total_pages = len(self.pages)
         rendered: List[Image.Image] = []
-        page_texts: List[str] = []
+        page_sections: List[PageTextSections] = []
         for idx, page in enumerate(self.pages, start=1):
             if self.config.page_numbers:
                 self._stamp_page_number(page, idx, total_pages)
             if self.config.footer:
                 self._stamp_page_footer(page, idx, total_pages)
-            page_texts.append("\n".join(page.text_lines))
+            page_sections.append(
+                PageTextSections(
+                    header=list(page.header_lines),
+                    body=list(page.text_lines),
+                    footer=list(page.footer_lines),
+                )
+            )
             # Multiply-blend mildliner highlighters directly over paper rulings before ink.
             base_with_hl = ImageChops.multiply(page.base, page.hl_multiply).convert("RGBA")
             composited = Image.alpha_composite(base_with_hl, page.tint)
@@ -1153,10 +1195,16 @@ class HandwritingRenderer:
                 composited = apply_scan_shader(composited, seed=page_seed)
             rendered.append(composited)
 
-        self.page_texts = page_texts
-        return rendered, page_texts
+        self.page_sections = page_sections
+        self.page_texts = [sec.combined_text() for sec in page_sections]
+        return rendered, page_sections
+
+    def render_blocks_with_text(self, blocks: Sequence[Block]) -> Tuple[List[Image.Image], List[str]]:
+        """Render parsed Markdown blocks and return ``(page_images, per_page_plain_texts)``."""
+        images, sections = self.render_blocks_with_sections(blocks)
+        return images, [sec.combined_text() for sec in sections]
 
     def render_blocks(self, blocks: Sequence[Block]) -> List[Image.Image]:
         """Render parsed Markdown blocks into finished A4 @ 300 DPI RGB Images."""
-        images, _ = self.render_blocks_with_text(blocks)
+        images, _ = self.render_blocks_with_sections(blocks)
         return images

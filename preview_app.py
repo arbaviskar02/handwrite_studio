@@ -527,7 +527,7 @@ class StudioState:
         blocks = parse_markdown(text)
         fm = FontManager(offline=self.offline, config_path=self.font_config)
         renderer = HandwritingRenderer(cfg, font_manager=fm)
-        pages, page_texts = renderer.render_blocks_with_text(blocks)
+        pages, page_sections = renderer.render_blocks_with_sections(blocks)
 
         session_id = uuid.uuid4().hex[:12]
         with self.lock:
@@ -535,7 +535,7 @@ class StudioState:
             if len(self.sessions) >= 3:
                 oldest = next(iter(self.sessions))
                 self.sessions.pop(oldest, None)
-            self.sessions[session_id] = (pages, cfg.title or "handwritten", page_texts)
+            self.sessions[session_id] = (pages, cfg.title or "handwritten", page_sections)
 
         data_urls: List[str] = []
         for page in pages:
@@ -562,14 +562,14 @@ class StudioState:
         with self.lock:
             cached = self.sessions.get(sid)
         if cached is not None:
-            pages, title, page_texts = cached
+            pages, title, page_sections = cached
         else:
             cfg = self._build_config(data)
             blocks = parse_markdown(str(data.get("markdown", "")))
             fm = FontManager(offline=self.offline, config_path=self.font_config)
-            pages, page_texts = HandwritingRenderer(cfg, font_manager=fm).render_blocks_with_text(blocks)
+            pages, page_sections = HandwritingRenderer(cfg, font_manager=fm).render_blocks_with_sections(blocks)
             title = cfg.title or "handwritten"
-        pdf_bytes = assemble_pdf_bytes(pages, title=title, page_texts=page_texts)
+        pdf_bytes = assemble_pdf_bytes(pages, title=title, page_sections=page_sections)
         safe_name = "".join(ch if ch.isalnum() or ch in "-_" else "_" for ch in title.lower()).strip("_") or "handwritten"
         return pdf_bytes, f"{safe_name}.pdf"
 

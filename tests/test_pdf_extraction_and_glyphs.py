@@ -8,13 +8,89 @@ from pathlib import Path
 
 import handwrite_studio as cli
 from src.fonts import FontManager, read_font_cmap, validate_font_file
-from src.pdf_builder import extract_pdf_text
+from src.pdf_builder import extract_pdf_text, extract_pdf_text_blocks, normalize_text_line
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 SAMPLE_CDAC_JSP = REPO_ROOT / "tests" / "sample_cdac_jsp.md"
+DAY1_ADVJAVA = REPO_ROOT / "tests" / "Day_1_AdvJAVA.md"
+ANANT_BLEND = REPO_ROOT / "fonts" / "custom" / "anant_blend.ttf"
 
 
 class TestPdfExtractionAndGlyphs(unittest.TestCase):
+    def test_normalize_text_line_markers_and_leading_spaces(self) -> None:
+        self.assertEqual(normalize_text_line("  ①Persistency"), "(1) Persistency")
+        self.assertEqual(normalize_text_line(" ③   Concurrency"), "(3) Concurrency")
+        self.assertEqual(normalize_text_line("  (2)   Service"), "(2) Service")
+        self.assertEqual(normalize_text_line("  (3)Destroy"), "(3) Destroy")
+        self.assertEqual(normalize_text_line("  ②  service()"), "(2) service()")
+        self.assertEqual(normalize_text_line("   destroy()"), "destroy()")
+        self.assertEqual(normalize_text_line("  ①/②"), "(1)/(2)")
+        # Preserve intentional code indentation when strip_leading=False.
+        self.assertEqual(normalize_text_line("    <jsp:setProperty />", strip_leading=False), "    <jsp:setProperty />")
+
+    def test_day1_advjava_list_markers_lifecycle_methods_and_running_headers(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            out_pdf = Path(tmp) / "day1.pdf"
+            font_args = ["--custom-font", str(ANANT_BLEND)] if ANANT_BLEND.is_file() else ["--font-slot", "blend", "--offline"]
+            rc = cli.main(
+                [
+                    "--input",
+                    str(DAY1_ADVJAVA),
+                    *font_args,
+                    "--ink",
+                    "dark_gel",
+                    "--paper",
+                    "ruled",
+                    "--title",
+                    "Web Java Day 1",
+                    "--date",
+                    "2026-12-26",
+                    "--page-numbers",
+                    "--footer",
+                    "--seed",
+                    "42",
+                    "--output",
+                    str(out_pdf),
+                ]
+            )
+            self.assertEqual(rc, 0)
+
+            page_blocks = extract_pdf_text_blocks(out_pdf)
+            self.assertGreaterEqual(len(page_blocks), 3)
+
+            all_body_lines = []
+            for page_idx, blocks in enumerate(page_blocks, start=1):
+                # Expect 3 distinct BT...ET bands: header, body, footer.
+                self.assertEqual(len(blocks), 3, f"Page {page_idx} should isolate header/body/footer BT blocks")
+                header_block, body_block, footer_block = blocks
+                header_lines = header_block.splitlines()
+                body_lines = body_block.splitlines()
+                footer_lines = footer_block.splitlines()
+
+                # Running header stays cleanly isolated in the header band with Pg X/Y.
+                self.assertIn("Web Java Day 1", header_lines)
+                self.assertIn(f"Pg {page_idx}/{len(page_blocks)}", header_lines)
+                self.assertFalse(any("Application Server" in ln for ln in header_lines))
+                self.assertFalse(any("Web Java Day 1" in ln for ln in body_lines))
+                self.assertIn(f"Page {page_idx} of {len(page_blocks)}", footer_lines)
+
+                # No accidental leading spaces on any extracted prose/list/header/footer line.
+                for ln in header_lines + body_lines + footer_lines:
+                    self.assertEqual(ln, ln.lstrip(" \t"), f"Unexpected leading whitespace on page {page_idx}: {ln!r}")
+
+                all_body_lines.extend(body_lines)
+
+            # Numbered/circled list items and lifecycle methods retain markers on the same line.
+            for expected in (
+                "(3) Persistency",
+                "(5) Concurrency",
+                "(2) Service",
+                "(3) Destroy",
+                "(2) service()",
+                "(3) destroy()",
+            ):
+                self.assertIn(expected, all_body_lines, f"Missing normalized list item: {expected!r}")
+
     def test_cdac_jsp_pdf_text_extraction_and_footer_metadata(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             out_pdf = Path(tmp) / "cdac_jsp.pdf"
@@ -57,8 +133,8 @@ class TestPdfExtractionAndGlyphs(unittest.TestCase):
 
             # Verify JSP/C-DAC technical tokens survive parsing + PDF roundtrip intact.
             self.assertIn("C-DAC", full_text)
-            self.assertIn('<jsp:useBean property="age" value="35" />', full_text)
-            self.assertIn("<%= myAge %>", full_text)
+            self.assertIn('(1) Declare a bean: <jsp:useBean property="age" value="35" />', full_text)
+            self.assertIn("(2) Evaluate expressions safely: <%= myAge %>", full_text)
             self.assertIn('property="age" value="35"', full_text)
 
             # Flag replacement or null bytes (corrupted text encoding).
@@ -121,7 +197,6 @@ class TestPdfExtractionAndGlyphs(unittest.TestCase):
             self.assertEqual(rc, 0)
             self.assertTrue((build_dir / "01_cdac.pdf").is_file())
             self.assertTrue((build_dir / "02_jsp.pdf").is_file())
-            # Batch mode leaves source files untouched (unlike --watch).
             self.assertTrue((notes_dir / "01_cdac.md").is_file())
             self.assertTrue((notes_dir / "02_jsp.txt").is_file())
 
