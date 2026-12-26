@@ -8,6 +8,7 @@ import base64
 import io
 import json
 import sys
+import tempfile
 import threading
 import uuid
 from datetime import date
@@ -165,10 +166,21 @@ class StudioState:
         self.offline = offline
         self.font_config = font_config
         self.lock = threading.Lock()
-        self.sessions: Dict[str, Tuple[List[Image.Image], str, List[PageTextSections]]] = {}
+        self.sessions: Dict[str, Tuple[tempfile.TemporaryDirectory[str], List[Path], str, List[PageTextSections]]] = {}
         self.watcher_observer: Any = None
         self.watcher_handler: Any = None
         self.watcher_info: Dict[str, Any] = {"running": False, "watch_dir": "", "out_dir": "", "events": []}
+
+    def cleanup_sessions(self) -> None:
+        """Remove all temporary session spool directories from disk."""
+        with self.lock:
+            old_sessions = list(self.sessions.values())
+            self.sessions.clear()
+        for td, _, _, _ in old_sessions:
+            try:
+                td.cleanup()
+            except Exception:
+                pass
 
     def _build_layout(self, data: Dict[str, Any]) -> PaperLayout:
         schema = extract_cli_schema(self.font_config, self.offline)
@@ -184,7 +196,12 @@ class StudioState:
             bottom_margin_mm=_opt_float(data.get("margin_bottom_mm"), d["margin_bottom_mm"]),
         )
 
-    def _build_config(self, data: Dict[str, Any], title_override: Optional[str] = None) -> RenderConfig:
+    def _build_config(
+        self,
+        data: Dict[str, Any],
+        title_override: Optional[str] = None,
+        base_dir: Optional[Path] = None,
+    ) -> RenderConfig:
         layout = self._build_layout(data)
         slot_val = _opt_str(data.get("font_slot"))
         mode_val = str(data.get("font_mode") or "document")
@@ -216,6 +233,8 @@ class StudioState:
             font_size_px=_opt_int(data.get("font_size")),
             offline=offline,
             cache_dir=cache_dir,
+            base_dir=base_dir,
+            low_memory=bool(data.get("low_memory", False)),
             layout=layout,
         )
 
@@ -232,24 +251,43 @@ class StudioState:
         blocks = parse_markdown(text)
         fm = self._make_font_manager(data)
         renderer = HandwritingRenderer(cfg, font_manager=fm)
-        pages, page_sections = renderer.render_blocks_with_sections(blocks)
+        spool_td = tempfile.TemporaryDirectory(prefix="handwrite_ui_spool_")
+        try:
+            page_paths, page_sections = renderer.render_blocks_to_spool(blocks, Path(spool_td.name))
 
-        preview_png_path = _opt_path(data.get("preview_png_path"))
-        save_preview_png = bool(data.get("preview_png", False))
-        saved_png: Optional[str] = None
-        if save_preview_png and preview_png_path is not None and pages:
-            dest = preview_png_path.expanduser().resolve()
-            dest.parent.mkdir(parents=True, exist_ok=True)
-            pages[0].save(dest, format="PNG", optimize=True)
-            saved_png = str(dest)
+            preview_png_path = _opt_path(data.get("preview_png_path"))
+            save_preview_png = bool(data.get("preview_png", False))
+            saved_png: Optional[str] = None
+            if save_preview_png and preview_png_path is not None and page_paths:
+                dest = preview_png_path.expanduser().resolve()
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                with Image.open(page_paths[0]) as first_img:
+                    first_img.convert("RGB").save(dest, format="PNG", optimize=True)
+                saved_png = str(dest)
+
+            data_urls: List[str] = []
+            for p_path in page_paths:
+                with Image.open(p_path) as page_img:
+                    data_urls.append(_to_data_url(page_img, (1240, 1754)))
+        except Exception:
+            spool_td.cleanup()
+            raise
 
         session_id = uuid.uuid4().hex[:12]
+        evicted: List[tempfile.TemporaryDirectory[str]] = []
         with self.lock:
-            if len(self.sessions) >= 3:
-                self.sessions.pop(next(iter(self.sessions)), None)
-            self.sessions[session_id] = (pages, cfg.title or "handwritten", page_sections)
+            while len(self.sessions) >= 3:
+                old_key = next(iter(self.sessions))
+                old_entry = self.sessions.pop(old_key, None)
+                if old_entry is not None:
+                    evicted.append(old_entry[0])
+            self.sessions[session_id] = (spool_td, page_paths, cfg.title or "handwritten", page_sections)
+        for old_td in evicted:
+            try:
+                old_td.cleanup()
+            except Exception:
+                pass
 
-        data_urls = [_to_data_url(p, (1240, 1754)) for p in pages]
         fonts_used = {
             "body": renderer.body_rf.spec.display_name,
             "heading": renderer.heading_rf.spec.display_name,
@@ -257,7 +295,7 @@ class StudioState:
         }
         return {
             "session_id": session_id,
-            "page_count": len(pages),
+            "page_count": len(page_paths),
             "pages": data_urls,
             "fonts_used": fonts_used,
             "saved_preview_png": saved_png,
@@ -265,18 +303,35 @@ class StudioState:
 
     def export_pdf(self, data: Dict[str, Any]) -> Tuple[bytes, str, Optional[str]]:
         sid = str(data.get("session_id") or "")
+        low_memory = bool(data.get("low_memory", False))
         with self.lock:
             cached = self.sessions.get(sid)
         if cached is not None:
-            pages, title, page_sections = cached
+            _, page_paths, title, page_sections = cached
+            pdf_bytes = assemble_pdf_bytes(
+                page_paths,
+                title=title,
+                page_sections=page_sections,
+                delete_source_paths=False,
+                low_memory=low_memory,
+            )
         else:
             cfg = self._build_config(data)
             blocks = parse_markdown(str(data.get("markdown", "")))
             fm = self._make_font_manager(data)
-            pages, page_sections = HandwritingRenderer(cfg, font_manager=fm).render_blocks_with_sections(blocks)
-            title = cfg.title or "handwritten"
+            with tempfile.TemporaryDirectory(prefix="handwrite_ui_export_") as tmp_dir:
+                page_paths, page_sections = HandwritingRenderer(cfg, font_manager=fm).render_blocks_to_spool(
+                    blocks, Path(tmp_dir)
+                )
+                title = cfg.title or "handwritten"
+                pdf_bytes = assemble_pdf_bytes(
+                    page_paths,
+                    title=title,
+                    page_sections=page_sections,
+                    delete_source_paths=True,
+                    low_memory=low_memory,
+                )
 
-        pdf_bytes = assemble_pdf_bytes(pages, title=title, page_sections=page_sections)
         saved_to: Optional[str] = None
         output_path = _opt_path(data.get("output"))
         if output_path is not None:
@@ -307,7 +362,7 @@ class StudioState:
         rendered: List[str] = []
         for src in sources:
             title = _opt_str(data.get("title")) or src.stem.replace("_", " ").replace("-", " ").title()
-            cfg = self._build_config(data, title_override=title)
+            cfg = self._build_config(data, title_override=title, base_dir=src.parent)
             saved = cli.render_text_to_pdf(src.read_text(encoding="utf-8"), dest_dir / f"{src.stem}.pdf", cfg, font_manager=fm)
             rendered.append(str(saved))
         return {"count": len(rendered), "out_dir": str(dest_dir), "files": rendered}
@@ -332,7 +387,7 @@ class StudioState:
 
         def on_file(src_path: Path, pdf_target: Path) -> Path:
             title = _opt_str(data.get("title")) or src_path.stem.replace("_", " ").replace("-", " ").title()
-            cfg = self._build_config(data, title_override=title)
+            cfg = self._build_config(data, title_override=title, base_dir=src_path.parent)
             saved = cli.render_text_to_pdf(src_path.read_text(encoding="utf-8"), pdf_target, cfg, font_manager=fm)
             with self.lock:
                 self.watcher_info["events"].append(f"{src_path.name} -> {saved.name}")
@@ -406,13 +461,17 @@ class StudioState:
     def build_calibration_pdf(self, data: Dict[str, Any]) -> Tuple[bytes, str]:
         layout = self._build_layout(data)
         page = render_print_calibration_page(layout)
-        pdf_bytes = assemble_pdf_bytes(
-            [page],
-            title="handwrite_studio A4 Print Calibration",
-            subject="Pre-ruled notebook alignment grid (print at 100% Actual Size)",
-            page_texts=["HANDWRITE STUDIO A4 PRINT CALIBRATION 100.0 mm scale check"],
-        )
-        return pdf_bytes, _to_data_url(page, (1240, 1754))
+        try:
+            pdf_bytes = assemble_pdf_bytes(
+                [page],
+                title="handwrite_studio A4 Print Calibration",
+                subject="Pre-ruled notebook alignment grid (print at 100% Actual Size)",
+                page_texts=["HANDWRITE STUDIO A4 PRINT CALIBRATION 100.0 mm scale check"],
+            )
+            data_url = _to_data_url(page, (1240, 1754))
+            return pdf_bytes, data_url
+        finally:
+            page.close()
 
 
 INDEX_HTML = r"""<!DOCTYPE html>
@@ -1161,6 +1220,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         print("\nShutting down studio server...")
     finally:
         server._studio_state.stop_watch()  # type: ignore[attr-defined]
+        server._studio_state.cleanup_sessions()  # type: ignore[attr-defined]
         server.server_close()
     return 0
 

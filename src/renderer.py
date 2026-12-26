@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import gc
 import math
 import re
+import tempfile
+from collections import OrderedDict
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Dict, List, Optional, Sequence, Tuple
@@ -51,15 +54,13 @@ def _normalize_date_text(raw: Optional[str]) -> Optional[str]:
     return cleaned or None
 
 
-def _doc_has_matching_header_date(blocks: Sequence[Block], date_text: Optional[str]) -> bool:
-    """Return True if the document already opens with a matching ``Date: <date>`` header line."""
-    if not date_text:
-        return False
-    target = date_text.strip().lower()
-    pattern = re.compile(rf"\bdate\s*:\s*{re.escape(target)}\b", re.IGNORECASE)
-    for block in list(blocks)[:4]:
+def _doc_has_matching_header_date(blocks: Sequence[Block], date_text: Optional[str] = None) -> bool:
+    """Return True if the document already opens with a ``Date: ...`` header line (matching CLI date or not)."""
+    _ = date_text  # Kept for signature compatibility with existing callers.
+    pattern = re.compile(r"(?:^|\s)(?:\*\*|__)?date\s*:\s*\S+", re.IGNORECASE)
+    for block in list(blocks)[:5]:
         if isinstance(block, (HeadingBlock, ParagraphBlock)):
-            text = "".join(s.text for s in block.spans)
+            text = "".join(s.text for s in block.spans).strip()
             if pattern.search(text):
                 return True
     return False
@@ -117,6 +118,7 @@ class RenderConfig:
     offline: bool = False
     cache_dir: Optional[Path] = None
     base_dir: Optional[Path] = None
+    low_memory: bool = False
     layout: PaperLayout = PaperLayout()
 
 
@@ -141,6 +143,32 @@ class PageCanvas:
     header_lines: List[str] = field(default_factory=list)
     text_lines: List[str] = field(default_factory=list)
     footer_lines: List[str] = field(default_factory=list)
+
+
+def _close_page_canvas(page: Optional[PageCanvas]) -> None:
+    """Explicitly close PIL buffers on a PageCanvas to release C-heap memory immediately."""
+    if page is None:
+        return
+    for attr in ("base", "hl_multiply", "tint", "ink"):
+        img = getattr(page, attr, None)
+        if img is not None:
+            try:
+                img.close()
+            except Exception:
+                pass
+
+
+def _composite_and_close_canvas(page: PageCanvas) -> Image.Image:
+    """Flatten a PageCanvas into an RGB image while immediately closing layers and intermediates."""
+    base_with_hl = ImageChops.multiply(page.base, page.hl_multiply).convert("RGBA")
+    composited = Image.alpha_composite(base_with_hl, page.tint)
+    base_with_hl.close()
+    final_rgba = Image.alpha_composite(composited, page.ink)
+    composited.close()
+    _close_page_canvas(page)
+    rgb = final_rgba.convert("RGB")
+    final_rgba.close()
+    return rgb
 
 
 class HandwritingRenderer:
@@ -223,8 +251,68 @@ class HandwritingRenderer:
         if self.space_w <= 2:
             self.space_w = self.base_font_size * 0.28
 
-        self.pages: List[PageCanvas] = []
+        self._active_page: Optional[PageCanvas] = None
+        self._page_count: int = 0
+        self._max_concurrent_active_pages: int = 0
+        self._active_spool_dir: Optional[Path] = None
+        self._spooled_raw_paths: List[Path] = []
+        self._spooled_final_paths: List[Path] = []
+        self._completed_page_sections: List[PageTextSections] = []
+        self._spool_single_pass: bool = False
+
+        # Bounded per-renderer font memoization to avoid per-glyph font_manager.load() calls.
+        self._max_dynamic_font_cache = 32
+        self._inline_code_font_cache: "OrderedDict[int, ImageFont.FreeTypeFont]" = OrderedDict()
+        self._circled_digit_font_cache: "OrderedDict[int, ImageFont.FreeTypeFont]" = OrderedDict()
+        self._fragment_font_load_count = 0
+        self._circled_font_load_count = 0
+
         self._base_paper_template = create_paper_page(self.layout).convert("RGB")
+
+    @property
+    def pages(self) -> List[PageCanvas]:
+        """Return at most the single active ``PageCanvas`` (never retains prior pages)."""
+        return [self._active_page] if self._active_page is not None else []
+
+    @property
+    def page_count(self) -> int:
+        """Total number of pages created during the current or most recent render."""
+        return self._page_count
+
+    def _get_inline_code_font(self, base_font_size: int) -> ImageFont.FreeTypeFont:
+        cached = self._inline_code_font_cache.get(base_font_size)
+        if cached is not None:
+            self._inline_code_font_cache.move_to_end(base_font_size)
+            return cached
+        scale = base_font_size / max(1, self.body_font.size)
+        code_size = int(round(self.base_font_size * self.code_rf.spec.size_scale * scale))
+        font = self.font_manager.load(
+            self.code_rf.path,
+            code_size,
+            variable_weight=self.code_rf.spec.variable_weight,
+        )
+        self._fragment_font_load_count += 1
+        self._inline_code_font_cache[base_font_size] = font
+        while len(self._inline_code_font_cache) > self._max_dynamic_font_cache:
+            self._inline_code_font_cache.popitem(last=False)
+        return font
+
+    def _get_circled_digit_font(self, font_size: int) -> ImageFont.FreeTypeFont:
+        digit_size = max(18, int(round(font_size * 0.70)))
+        cached = self._circled_digit_font_cache.get(digit_size)
+        if cached is not None:
+            self._circled_digit_font_cache.move_to_end(digit_size)
+            return cached
+        font = self.font_manager.load(
+            self.body_rf.path,
+            digit_size,
+            variable_weight=self.body_rf.spec.variable_weight,
+        )
+        self._circled_font_load_count += 1
+        self._circled_digit_font_cache[digit_size] = font
+        while len(self._circled_digit_font_cache) > self._max_dynamic_font_cache:
+            self._circled_digit_font_cache.popitem(last=False)
+        return font
 
     def _load_role_font(self, rf: ResolvedFont, scale: float) -> ImageFont.FreeTypeFont:
         return self.font_manager.load(
@@ -254,7 +342,50 @@ class HandwritingRenderer:
             return resolve_highlighter_color(span.highlight_color)
         return self.highlighter_color
 
+    def _flush_active_page(self) -> None:
+        """Composite, write to disk spool, close all PIL buffers, and clear the active canvas."""
+        page = self._active_page
+        if page is None:
+            return
+        if self._active_spool_dir is None:
+            _close_page_canvas(page)
+            self._active_page = None
+            return
+
+        page_idx = self._page_count
+        self._completed_page_sections.append(
+            PageTextSections(
+                header=list(page.header_lines),
+                body=list(page.text_lines),
+                footer=list(page.footer_lines),
+            )
+        )
+        self._active_page = None
+        rgb = _composite_and_close_canvas(page)
+        del page
+
+        if self._spool_single_pass:
+            if self.config.scan_effect:
+                page_seed = (self.config.seed + page_idx * 997) if self.config.seed is not None else None
+                scanned = apply_scan_shader(rgb, seed=page_seed)
+                rgb.close()
+                rgb = scanned
+            dest = self._active_spool_dir / f"page_{page_idx:04d}.png"
+            rgb.save(dest, format="PNG", compress_level=1)
+            rgb.close()
+            self._spooled_final_paths.append(dest)
+        else:
+            raw_dest = self._active_spool_dir / f"raw_{page_idx:04d}.png"
+            rgb.save(raw_dest, format="PNG", compress_level=1)
+            rgb.close()
+            self._spooled_raw_paths.append(raw_dest)
+
+        if self.config.low_memory:
+            gc.collect()
+
     def _new_page(self) -> PageCanvas:
+        if self._active_page is not None:
+            self._flush_active_page()
         self.physics.reset_page()
         w, h = self.layout.width_px, self.layout.height_px
         safe_first_y = max(self.layout.first_line_px, self.layout.header_line_px + self.body_font.size * 1.45)
@@ -267,13 +398,15 @@ class HandwritingRenderer:
             cursor_y=safe_first_y,
         )
         self._draw_page_header(page)
-        self.pages.append(page)
+        self._active_page = page
+        self._page_count += 1
+        self._max_concurrent_active_pages = max(self._max_concurrent_active_pages, 1)
         return page
 
     def _current_page(self) -> PageCanvas:
-        if not self.pages:
+        if self._active_page is None:
             return self._new_page()
-        return self.pages[-1]
+        return self._active_page
 
     def _ensure_space(self, needed_height: float) -> PageCanvas:
         page = self._current_page()
@@ -291,7 +424,7 @@ class HandwritingRenderer:
         date_reserve = 340.0 if self.config.date_text else 0.0
         max_title_w = max(200.0, self.layout.content_width_px - reserve_right - date_reserve - 24.0)
 
-        if self.config.title and len(self.pages) == 0:
+        if self.config.title and self._page_count == 0:
             title_font = self.header_font
             title_text = self.config.title
             if self._measure_text(title_text, title_font) > max_title_w:
@@ -324,7 +457,7 @@ class HandwritingRenderer:
             )
 
         clean_date = _normalize_date_text(self.config.date_text)
-        show_date = bool(clean_date) and not (len(self.pages) == 0 and getattr(self, "_suppress_page1_date", False))
+        show_date = bool(clean_date) and not (self._page_count == 0 and getattr(self, "_suppress_page1_date", False))
         if show_date and clean_date:
             date_label = f"Date: {clean_date}"
             date_w = self._measure_text(date_label, self.meta_font)
@@ -367,8 +500,8 @@ class HandwritingRenderer:
             text_target=page.header_lines,
         )
 
-    def _stamp_page_footer(self, page: PageCanvas, page_num: int, total_pages: int) -> None:
-        footer_baseline = A4_HEIGHT_PX - mm_to_px(7.8)
+    def _stamp_page_footer(self, page: PageCanvas, page_num: int, total_pages: int, y_offset: float = 0.0) -> None:
+        footer_baseline = A4_HEIGHT_PX - mm_to_px(7.8) - y_offset
         rule_y = footer_baseline - self.meta_font.size * 0.95
         ink_draw = ImageDraw.Draw(page.ink, "RGBA")
         rule_col = self._ink_rgba(alpha=max(65, int(self.ink.base_alpha * 0.28)))
@@ -445,13 +578,7 @@ class HandwritingRenderer:
 
     def _fragment_font(self, frag_span: InlineSpan, base_font: ImageFont.FreeTypeFont) -> ImageFont.FreeTypeFont:
         if frag_span.code:
-            scale = base_font.size / max(1, self.body_font.size)
-            code_size = int(round(self.base_font_size * self.code_rf.spec.size_scale * scale))
-            return self.font_manager.load(
-                self.code_rf.path,
-                code_size,
-                variable_weight=self.code_rf.spec.variable_weight,
-            )
+            return self._get_inline_code_font(base_font.size)
         return base_font
 
     def _measure_token(self, token: Sequence[WordFragment], base_font: ImageFont.FreeTypeFont) -> float:
@@ -687,7 +814,7 @@ class HandwritingRenderer:
                     cy_c = baseline_y - font.size * 0.30
                     c_col = self._ink_rgba(alpha=min(238, self.ink.base_alpha), rgb_override=rgb_override)
                     self.physics.draw_hand_circle(ink_draw, cx_c, cy_c, r_circ, r_circ, c_col, width=2)
-                    d_font = self.font_manager.load(self.body_rf.path, max(18, int(round(font.size * 0.70))), variable_weight=self.body_rf.spec.variable_weight)
+                    d_font = self._get_circled_digit_font(font.size)
                     dw = self._measure_text(digit, d_font)
                     g_img, ax, ay = self.physics.render_glyph(digit, d_font, self.ink, 0.0, int(min(255, round(self.ink.base_alpha * alpha_scale))), rgb_override=rgb_override, bold=True)
                     page.ink.alpha_composite(g_img, dest=(int(round(cx_c - dw / 2.0 - ax)), int(round(baseline_y - font.size * 0.06 - ay))))
@@ -882,7 +1009,7 @@ class HandwritingRenderer:
                 num_str = str(block.number)
                 cx = line_x - 36.0
                 cy = page.cursor_y - self.body_font.size * 0.30
-                if block.circled or 1 <= block.number <= 8:
+                if block.circled and 1 <= block.number <= 8:
                     rx = 21.5 if len(num_str) <= 1 else 26.5
                     ry = 21.5
                     circle_col = self._ink_rgba(alpha=min(238, self.ink.base_alpha))
@@ -993,7 +1120,7 @@ class HandwritingRenderer:
                     "language": raw_lang,
                     "kind": diag.kind,
                     "line_count": len(block.code.splitlines()),
-                    "pages": [len(self.pages)],
+                    "pages": [self._page_count],
                     "chunks": 1,
                 }
             )
@@ -1053,7 +1180,7 @@ class HandwritingRenderer:
                 chunk_rows = remaining[: max(1, max_rows_here)]
                 remaining = remaining[len(chunk_rows) :]
 
-            pages_used.append(len(self.pages))
+            pages_used.append(self._page_count)
             box_y0 = page.cursor_y - lh * 0.40
             box_y1 = box_y0 + pad_top + pad_bottom + len(chunk_rows) * code_step
 
@@ -1377,7 +1504,7 @@ class HandwritingRenderer:
             idraw.text((bx0 + (box_w - mw) / 2.0, by0 + (box_h - self.meta_font.size) / 2.0 - 4.0), msg, font=self.meta_font, fill=self._ink_rgba(alpha=210, rgb_override=(112, 58, 54)))
             page.text_lines.append(normalize_text_line(msg, strip_leading=True))
             self._image_placements.append(
-                {"path": str(block.path), "alt": alt_label, "status": "fallback", "reason": error_note, "page": len(self.pages)}
+                {"path": str(block.path), "alt": alt_label, "status": "fallback", "reason": error_note, "page": self._page_count}
             )
             next_idx = max(page.line_index + 1, int(math.ceil((by1 + lh * 0.35 - self.layout.first_line_px) / lh)))
             page.line_index = next_idx
@@ -1423,7 +1550,7 @@ class HandwritingRenderer:
             page.text_lines.append(normalize_text_line(f"[Image: {alt_label}]", strip_leading=True))
 
         self._image_placements.append(
-            {"path": str(resolved), "alt": alt_label, "status": "embedded", "size": (draw_w, draw_h), "page": len(self.pages)}
+            {"path": str(resolved), "alt": alt_label, "status": "embedded", "size": (draw_w, draw_h), "page": self._page_count}
         )
         next_idx = max(page.line_index + 1, int(math.ceil((dy + total_h + lh * 0.35 - self.layout.first_line_px) / lh)))
         page.line_index = next_idx
@@ -1437,63 +1564,147 @@ class HandwritingRenderer:
         self.physics.draw_hand_line(ink_draw, self.layout.left_px + 24, y, self.layout.right_px - 24, y, col, width=2, amplitude=1.4)
         self._advance_lines(page, 0.75)
 
-    def render_blocks_with_sections(self, blocks: Sequence[Block]) -> Tuple[List[Image.Image], List[PageTextSections]]:
-        """Render parsed Markdown blocks and return ``(page_images, per_page_text_sections)``."""
-        self.pages = []
+    def _finalize_spooled_pages(self, spool_dir: Path) -> Tuple[List[Path], List[PageTextSections]]:
+        """Stamp total-page-dependent header/footer strips and optional scan shader one page at a time."""
+        if self._spool_single_pass:
+            return list(self._spooled_final_paths), list(self._completed_page_sections)
+
+        total_pages = self._page_count
+        final_paths: List[Path] = []
+        final_sections: List[PageTextSections] = []
+        w = self.layout.width_px
+        header_h = min(A4_HEIGHT_PX, max(120, int(math.ceil(self.layout.header_line_px + 28.0))))
+        footer_baseline = A4_HEIGHT_PX - mm_to_px(7.8)
+        footer_y0 = max(0, int(math.floor(footer_baseline - self.meta_font.size * 0.95 - 36.0)))
+        footer_h = max(1, A4_HEIGHT_PX - footer_y0)
+
+        for idx, (raw_path, sec) in enumerate(zip(self._spooled_raw_paths, self._completed_page_sections), start=1):
+            with Image.open(raw_path) as src:
+                rgb = src.convert("RGB")
+
+            header_lines = list(sec.header)
+            footer_lines = list(sec.footer)
+            if self.config.page_numbers or self.config.footer:
+                rgba = rgb.convert("RGBA")
+                rgb.close()
+                if self.config.page_numbers:
+                    h_ink = Image.new("RGBA", (w, header_h), (0, 0, 0, 0))
+                    h_dummy = PageCanvas(
+                        base=h_ink,
+                        hl_multiply=h_ink,
+                        tint=h_ink,
+                        ink=h_ink,
+                        header_lines=header_lines,
+                    )
+                    self._stamp_page_number(h_dummy, idx, total_pages)
+                    rgba.alpha_composite(h_ink, dest=(0, 0))
+                    h_ink.close()
+                if self.config.footer:
+                    f_ink = Image.new("RGBA", (w, footer_h), (0, 0, 0, 0))
+                    f_dummy = PageCanvas(
+                        base=f_ink,
+                        hl_multiply=f_ink,
+                        tint=f_ink,
+                        ink=f_ink,
+                        footer_lines=footer_lines,
+                    )
+                    self._stamp_page_footer(f_dummy, idx, total_pages, y_offset=float(footer_y0))
+                    rgba.alpha_composite(f_ink, dest=(0, footer_y0))
+                    f_ink.close()
+                rgb = rgba.convert("RGB")
+                rgba.close()
+
+            if self.config.scan_effect:
+                page_seed = (self.config.seed + idx * 997) if self.config.seed is not None else None
+                scanned = apply_scan_shader(rgb, seed=page_seed)
+                rgb.close()
+                rgb = scanned
+
+            final_path = spool_dir / f"page_{idx:04d}.png"
+            rgb.save(final_path, format="PNG", compress_level=1)
+            rgb.close()
+            raw_path.unlink(missing_ok=True)
+            final_paths.append(final_path)
+            final_sections.append(PageTextSections(header=header_lines, body=list(sec.body), footer=footer_lines))
+
+            if self.config.low_memory:
+                gc.collect()
+
+        self._spooled_raw_paths.clear()
+        self._spooled_final_paths = list(final_paths)
+        self._completed_page_sections = list(final_sections)
+        return final_paths, final_sections
+
+    def render_blocks_to_spool(
+        self,
+        blocks: Sequence[Block],
+        spool_dir: Path,
+    ) -> Tuple[List[Path], List[PageTextSections]]:
+        """Render blocks using a single active ``PageCanvas``, spooling finished PNGs to ``spool_dir``."""
+        target_dir = Path(spool_dir)
+        target_dir.mkdir(parents=True, exist_ok=True)
+
+        self._active_page = None
+        self._page_count = 0
+        self._max_concurrent_active_pages = 0
+        self._active_spool_dir = target_dir
+        self._spooled_raw_paths = []
+        self._spooled_final_paths = []
+        self._completed_page_sections = []
+        self._spool_single_pass = not (self.config.page_numbers or self.config.footer)
         self._heading_underlines: List[Dict[str, object]] = []
         self._code_block_placements: List[Dict[str, object]] = []
         self._image_placements: List[Dict[str, object]] = []
         clean_date = _normalize_date_text(self.config.date_text)
         self._suppress_page1_date = _doc_has_matching_header_date(blocks, clean_date)
-        self._new_page()
 
-        for block in blocks:
-            if isinstance(block, HeadingBlock):
-                self._render_heading(block)
-            elif isinstance(block, ParagraphBlock):
-                self._render_paragraph(block)
-            elif isinstance(block, BulletItemBlock):
-                self._render_bullet_item(block)
-            elif isinstance(block, NumberedItemBlock):
-                self._render_numbered_item(block)
-            elif isinstance(block, CodeBlock):
-                self._render_code_block(block)
-            elif isinstance(block, CalloutBlock):
-                self._render_callout(block)
-            elif isinstance(block, TableBlock):
-                self._render_table(block)
-            elif isinstance(block, ImageBlock):
-                self._render_image(block)
-            elif isinstance(block, HorizontalRuleBlock):
-                self._render_hr()
+        try:
+            self._new_page()
+            for block in blocks:
+                if isinstance(block, HeadingBlock):
+                    self._render_heading(block)
+                elif isinstance(block, ParagraphBlock):
+                    self._render_paragraph(block)
+                elif isinstance(block, BulletItemBlock):
+                    self._render_bullet_item(block)
+                elif isinstance(block, NumberedItemBlock):
+                    self._render_numbered_item(block)
+                elif isinstance(block, CodeBlock):
+                    self._render_code_block(block)
+                elif isinstance(block, CalloutBlock):
+                    self._render_callout(block)
+                elif isinstance(block, TableBlock):
+                    self._render_table(block)
+                elif isinstance(block, ImageBlock):
+                    self._render_image(block)
+                elif isinstance(block, HorizontalRuleBlock):
+                    self._render_hr()
 
-        total_pages = len(self.pages)
-        rendered: List[Image.Image] = []
-        page_sections: List[PageTextSections] = []
-        for idx, page in enumerate(self.pages, start=1):
-            if self.config.page_numbers:
-                self._stamp_page_number(page, idx, total_pages)
-            if self.config.footer:
-                self._stamp_page_footer(page, idx, total_pages)
-            page_sections.append(
-                PageTextSections(
-                    header=list(page.header_lines),
-                    body=list(page.text_lines),
-                    footer=list(page.footer_lines),
-                )
-            )
-            # Multiply-blend mildliner highlighters directly over paper rulings before ink.
-            base_with_hl = ImageChops.multiply(page.base, page.hl_multiply).convert("RGBA")
-            composited = Image.alpha_composite(base_with_hl, page.tint)
-            composited = Image.alpha_composite(composited, page.ink).convert("RGB")
-            if self.config.scan_effect:
-                page_seed = (self.config.seed + idx * 997) if self.config.seed is not None else None
-                composited = apply_scan_shader(composited, seed=page_seed)
-            rendered.append(composited)
+            self._flush_active_page()
+            final_paths, page_sections = self._finalize_spooled_pages(target_dir)
+        finally:
+            if self._active_page is not None:
+                _close_page_canvas(self._active_page)
+                self._active_page = None
+            self._active_spool_dir = None
 
         self.page_sections = page_sections
         self.page_texts = [sec.combined_text() for sec in page_sections]
-        return rendered, page_sections
+        return final_paths, page_sections
+
+    def render_blocks_with_sections(self, blocks: Sequence[Block]) -> Tuple[List[Image.Image], List[PageTextSections]]:
+        """Render parsed Markdown blocks and return ``(page_images, per_page_text_sections)``.
+
+        Internally renders with a single active ``PageCanvas`` spooled to disk, then loads
+        final RGB page images for callers that explicitly need in-memory ``List[Image.Image]``.
+        """
+        with tempfile.TemporaryDirectory(prefix="handwrite_spool_") as tmp_dir:
+            paths, page_sections = self.render_blocks_to_spool(blocks, Path(tmp_dir))
+            rendered: List[Image.Image] = []
+            for path in paths:
+                with Image.open(path) as img:
+                    rendered.append(img.convert("RGB"))
+            return rendered, page_sections
 
     def render_blocks_with_text(self, blocks: Sequence[Block]) -> Tuple[List[Image.Image], List[str]]:
         """Render parsed Markdown blocks and return ``(page_images, per_page_plain_texts)``."""

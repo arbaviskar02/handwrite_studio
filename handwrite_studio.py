@@ -5,7 +5,9 @@ from __future__ import annotations
 
 import argparse
 import sys
+import tempfile
 import time
+import traceback
 from datetime import date, datetime
 from pathlib import Path
 from typing import List, Optional, Sequence
@@ -24,7 +26,7 @@ from src.fonts import (
 )
 from src.paper import PAPER_CHOICES, PaperLayout, normalize_paper_preset, render_print_calibration_page
 from src.parser import parse_markdown
-from src.pdf_builder import save_images_as_pdf
+from src.pdf_builder import save_images_as_pdf, save_spooled_pages_as_pdf
 from src.renderer import HandwritingRenderer, RenderConfig
 from src.watcher import SUPPORTED_EXTENSIONS, start_folder_watcher
 
@@ -56,6 +58,13 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--out-dir", "--output-dir", dest="output_dir", type=Path, default=None, help="Output directory for --batch or --watch mode.")
     parser.add_argument("--preview-png", type=Path, default=None, help="Optional path to also save a PNG preview of page 1.")
     parser.add_argument("--seed", type=int, default=None, help="Integer RNG seed for reproducible jitter, slant drift, and scan shader.")
+    parser.add_argument(
+        "--low-memory",
+        "--disk-spool",
+        dest="low_memory",
+        action="store_true",
+        help="Force aggressive GC between disk-spooled pages (single-active-page disk spooling is enabled by default for CLI/batch/watch).",
+    )
 
     style = parser.add_argument_group("Fonts, Ink & Highlighting")
     style.add_argument("--font-slot", choices=FONT_SLOTS, default=None, help="4-slot font selector backed by config/fonts.json (blend, playpen, cursive, wildcard).")
@@ -137,6 +146,7 @@ def _build_render_config(
         offline=args.offline,
         cache_dir=args.cache_dir,
         base_dir=base_dir,
+        low_memory=bool(getattr(args, "low_memory", False)),
         layout=_build_layout(args),
     )
 
@@ -148,25 +158,31 @@ def render_text_to_pdf(
     font_manager: Optional[FontManager] = None,
     preview_png: Optional[Path] = None,
 ) -> Path:
-    """Parse Markdown text, render A4 pages with invisible searchable text layer, and write the PDF."""
+    """Parse Markdown text, spool single-active-page renders to disk, and stream into a PDF."""
     blocks = parse_markdown(text)
     renderer = HandwritingRenderer(config=config, font_manager=font_manager)
     if renderer.body_rf.used_fallback and renderer.body_rf.slot is not None:
         print(f"[fonts] {renderer.body_rf.fallback_reason}", file=sys.stderr)
     elif renderer.used_cursive_fallback:
         print("[fonts] Dancing Script unavailable; using Kalam fallback.", file=sys.stderr)
-    pages, page_sections = renderer.render_blocks_with_sections(blocks)
-    if preview_png is not None and pages:
-        png_dest = Path(preview_png).expanduser().resolve()
-        png_dest.parent.mkdir(parents=True, exist_ok=True)
-        pages[0].save(png_dest, format="PNG", optimize=True)
-        print(f"Saved page 1 preview -> {png_dest}")
-    return save_images_as_pdf(
-        pages,
-        output_path=output_path,
-        title=config.title or output_path.stem,
-        page_sections=page_sections,
-    )
+    with tempfile.TemporaryDirectory(prefix="handwrite_spool_") as spool_tmp:
+        page_paths, page_sections = renderer.render_blocks_to_spool(blocks, Path(spool_tmp))
+        if preview_png is not None and page_paths:
+            png_dest = Path(preview_png).expanduser().resolve()
+            png_dest.parent.mkdir(parents=True, exist_ok=True)
+            from PIL import Image
+
+            with Image.open(page_paths[0]) as first_page:
+                first_page.convert("RGB").save(png_dest, format="PNG", optimize=True)
+            print(f"Saved page 1 preview -> {png_dest}")
+        return save_spooled_pages_as_pdf(
+            page_paths,
+            output_path=output_path,
+            title=config.title or output_path.stem,
+            page_sections=page_sections,
+            delete_source_paths=True,
+            low_memory=config.low_memory,
+        )
 
 
 def batch_render_folder(
@@ -196,7 +212,12 @@ def batch_render_folder(
         title = args.title if args.title is not None else src.stem.replace("_", " ").replace("-", " ").title()
         cfg = _build_render_config(args, title_override=title, base_dir=src.parent)
         pdf_dest = dest_dir / f"{src.stem}.pdf"
-        saved = render_text_to_pdf(content, pdf_dest, cfg, font_manager=fm)
+        try:
+            saved = render_text_to_pdf(content, pdf_dest, cfg, font_manager=fm)
+        except Exception as exc:
+            print(f"[batch][error] Failed to render '{src.name}': {exc}", file=sys.stderr)
+            traceback.print_exc()
+            raise
         print(f"[batch] Rendered '{src.name}' -> '{saved}'")
         rendered_pdfs.append(saved)
     return rendered_pdfs
@@ -232,17 +253,20 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             layout = _build_layout(args)
             out_path = args.output or default_output_path("print_calibration")
             page = render_print_calibration_page(layout)
-            saved = save_images_as_pdf(
-                [page],
-                output_path=out_path,
-                title="handwrite_studio A4 Print Calibration",
-                subject="Pre-ruled notebook alignment grid (print at 100% Actual Size)",
-                page_texts=["HANDWRITE STUDIO A4 PRINT CALIBRATION 100.0 mm scale check"],
-            )
-            if args.preview_png is not None:
-                png_dest = args.preview_png.expanduser().resolve()
-                png_dest.parent.mkdir(parents=True, exist_ok=True)
-                page.save(png_dest, format="PNG", optimize=True)
+            try:
+                saved = save_images_as_pdf(
+                    [page],
+                    output_path=out_path,
+                    title="handwrite_studio A4 Print Calibration",
+                    subject="Pre-ruled notebook alignment grid (print at 100% Actual Size)",
+                    page_texts=["HANDWRITE STUDIO A4 PRINT CALIBRATION 100.0 mm scale check"],
+                )
+                if args.preview_png is not None:
+                    png_dest = args.preview_png.expanduser().resolve()
+                    png_dest.parent.mkdir(parents=True, exist_ok=True)
+                    page.save(png_dest, format="PNG", optimize=True)
+            finally:
+                page.close()
             print(f"Saved print calibration sheet -> {saved}")
             return 0
 
@@ -269,10 +293,15 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             output_dir = chosen_out.expanduser().resolve()
 
             def handle_file(src_path: Path, pdf_target: Path) -> Path:
-                content = src_path.read_text(encoding="utf-8")
-                title = args.title if args.title is not None else src_path.stem.replace("_", " ").replace("-", " ").title()
-                cfg = _build_render_config(args, title_override=title, base_dir=src_path.parent)
-                return render_text_to_pdf(content, pdf_target, cfg, font_manager=fm)
+                try:
+                    content = src_path.read_text(encoding="utf-8")
+                    title = args.title if args.title is not None else src_path.stem.replace("_", " ").replace("-", " ").title()
+                    cfg = _build_render_config(args, title_override=title, base_dir=src_path.parent)
+                    return render_text_to_pdf(content, pdf_target, cfg, font_manager=fm)
+                except Exception as exc:
+                    print(f"[watch][error] Failed to render '{src_path.name}': {exc}", file=sys.stderr)
+                    traceback.print_exc()
+                    raise
 
             observer, handler = start_folder_watcher(
                 watch_dir=watch_dir,
@@ -336,6 +365,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         return 2
     except Exception as exc:
         print(f"Unexpected error: {exc}", file=sys.stderr)
+        traceback.print_exc()
         return 1
 
 

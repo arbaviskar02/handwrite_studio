@@ -92,6 +92,26 @@ class TestVisualPolish(unittest.TestCase):
         self.assertNotIn("Date: Date:", joined)
         self.assertIn("Date: 2026-12-26", sections2[0].header)
 
+        # Case 3: Markdown already declares a DIFFERENT Date: line -> still suppress page 1 CLI header Date.
+        md_other_date = "# Day 3 Notes\n\nDate: 2026-12-20\n\nEntity annotations."
+        cfg3 = RenderConfig(
+            font_slot="blend",
+            ink_preset="dark_gel",
+            paper_preset="ruled",
+            title="Day 3",
+            date_text="2026-12-26",
+            page_numbers=True,
+            footer=True,
+            seed=7,
+            offline=True,
+        )
+        _, sections3 = HandwritingRenderer(cfg3).render_blocks_with_sections(parse_markdown(md_other_date))
+        self.assertFalse(
+            any("Date:" in ln for ln in sections3[0].header),
+            f"CLI header Date should be suppressed when document declares its own Date: {sections3[0].header}",
+        )
+        self.assertTrue(any("Date: 2026-12-20" in ln for ln in sections3[0].body))
+
 
 class TestStudioUIConfigContract(unittest.TestCase):
     def test_api_config_matches_argparse_and_fonts_json(self) -> None:
@@ -176,6 +196,7 @@ class TestStudioUIConfigContract(unittest.TestCase):
                     self.assertTrue((in_dir / "a.md").is_file())
         finally:
             server._studio_state.stop_watch()  # type: ignore[attr-defined]
+            server._studio_state.cleanup_sessions()  # type: ignore[attr-defined]
             server.shutdown()
             server.server_close()
             thread.join(timeout=3)

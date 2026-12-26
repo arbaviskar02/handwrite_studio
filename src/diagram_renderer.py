@@ -16,6 +16,21 @@ DIAGRAM_LANGUAGES = frozenset({"diagram", "flow", "flowchart", "ascii"})
 MINDMAP_LANGUAGES = frozenset({"mindmap", "mind-map"})
 PLAIN_FENCE_LANGUAGES = frozenset({"", "text", "txt", "plain"})
 
+MAX_DIAGRAM_DIM_PX = 3600
+MAX_DIAGRAM_PIXELS = 8_000_000
+MAX_DIAGRAM_ITEMS = 80
+
+
+def _check_diagram_buffer(width: int, height: int) -> None:
+    """Reject non-positive or oversized Pillow diagram buffers before allocation."""
+    if width <= 0 or height <= 0:
+        raise ValueError(f"Diagram renderer received invalid buffer dimensions: {width}x{height}")
+    if width > MAX_DIAGRAM_DIM_PX or height > MAX_DIAGRAM_DIM_PX or (width * height) > MAX_DIAGRAM_PIXELS:
+        raise ValueError(
+            f"Diagram buffer {width}x{height} ({width * height:,} px) exceeds safety limit "
+            f"({MAX_DIAGRAM_DIM_PX}px / {MAX_DIAGRAM_PIXELS:,} px)."
+        )
+
 _PASTEL_CYCLE: Tuple[RGB, ...] = (
     (255, 243, 176),  # soft cream-yellow
     (194, 240, 208),  # mint green
@@ -673,6 +688,7 @@ def _render_mindmap(
     natural_w = max(920.0, left_span + right_span)
     canvas_w = int(math.ceil(natural_w))
     canvas_h = int(max(root_ry * 2.5 + 90.0, max(right_h, left_h) + 120.0))
+    _check_diagram_buffer(canvas_w, canvas_h)
     tint = Image.new("RGBA", (canvas_w, canvas_h), (0, 0, 0, 0))
     ink_img = Image.new("RGBA", (canvas_w, canvas_h), (0, 0, 0, 0))
     td = ImageDraw.Draw(tint, "RGBA")
@@ -928,6 +944,7 @@ def _render_flow_graph(
                 x_cur += nw + gap_secondary
             y_cur += lh + v_gap
 
+    _check_diagram_buffer(canvas_w, canvas_h)
     tint = Image.new("RGBA", (canvas_w, canvas_h), (0, 0, 0, 0))
     ink_img = Image.new("RGBA", (canvas_w, canvas_h), (0, 0, 0, 0))
     td = ImageDraw.Draw(tint, "RGBA")
@@ -1090,6 +1107,7 @@ def _render_ascii_boxes(
         canvas_w = int(max(420.0, max(d[0] for d in root_dims) + margin * 2))
         canvas_h = int(max(160.0, sum(d[1] for d in root_dims) + 56.0 * (len(root_dims) - 1) + margin * 2))
 
+    _check_diagram_buffer(canvas_w, canvas_h)
     tint = Image.new("RGBA", (canvas_w, canvas_h), (0, 0, 0, 0))
     ink_img = Image.new("RGBA", (canvas_w, canvas_h), (0, 0, 0, 0))
     td = ImageDraw.Draw(tint, "RGBA")
@@ -1227,16 +1245,24 @@ def render_diagram_block(
     kind = detect_diagram_kind(code, language)
     if kind is None:
         return None
-    if kind == "mindmap":
-        root = parse_mindmap(code, allow_multi_root=(language or "").strip().lower() in MINDMAP_LANGUAGES)
-        if root is None:
-            return None
-        return _render_mindmap(root, max_width, label_font, root_font, small_font, ink, highlighter_name, physics)
+    non_empty_lines = [ln for ln in code.splitlines() if ln.strip()]
+    if len(non_empty_lines) > MAX_DIAGRAM_ITEMS:
+        return None
+    try:
+        if kind == "mindmap":
+            root = parse_mindmap(code, allow_multi_root=(language or "").strip().lower() in MINDMAP_LANGUAGES)
+            if root is None:
+                return None
+            return _render_mindmap(root, max_width, label_font, root_font, small_font, ink, highlighter_name, physics)
 
-    boxes = parse_ascii_boxes(code)
-    if boxes is not None:
-        return _render_ascii_boxes(boxes, max_width, label_font, small_font, ink, highlighter_name, physics)
-    graph = parse_bracket_flow(code)
-    if graph is not None:
-        return _render_flow_graph(graph, max_width, label_font, small_font, ink, highlighter_name, physics)
+        boxes = parse_ascii_boxes(code)
+        if boxes is not None:
+            return _render_ascii_boxes(boxes, max_width, label_font, small_font, ink, highlighter_name, physics)
+        graph = parse_bracket_flow(code)
+        if graph is not None:
+            if len(graph.nodes) > MAX_DIAGRAM_ITEMS:
+                return None
+            return _render_flow_graph(graph, max_width, label_font, small_font, ink, highlighter_name, physics)
+    except ValueError:
+        return None
     return None

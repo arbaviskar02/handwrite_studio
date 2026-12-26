@@ -472,19 +472,39 @@ def draw_chisel_highlighter_stroke(
     overlay_white_rgb.paste(multiplied, (sx0, sy0))
 
 
+MAX_SCAN_DIM_PX = 4500
+MAX_SCAN_PIXELS = 14_000_000
+
+
 def apply_scan_shader(page: Image.Image, seed: Optional[int] = None) -> Image.Image:
     """Apply subtle notebook scan shader: grain, vignette/edge shadow, 0.2–0.5° skew, and contrast compression."""
-    rng = random.Random(seed)
     w, h = page.size
+    if w <= 0 or h <= 0:
+        raise ValueError(f"Scan shader received invalid image dimensions: {w}x{h}")
+    if w > MAX_SCAN_DIM_PX or h > MAX_SCAN_DIM_PX or (w * h) > MAX_SCAN_PIXELS:
+        raise ValueError(
+            f"Scan shader refused oversized image buffer: {w}x{h} ({w * h:,} px exceeds limit "
+            f"{MAX_SCAN_DIM_PX}px / {MAX_SCAN_PIXELS:,} px)."
+        )
+
+    rng = random.Random(seed)
     work = page.convert("RGB")
 
     # 1. Fine deterministic paper fiber texture.
     nw, nh = max(128, w // 4), max(128, h // 4)
     noise_small = Image.frombytes("L", (nw, nh), rng.randbytes(nw * nh))
     noise_full = noise_small.resize((w, h), resample=Image.Resampling.BILINEAR)
+    noise_small.close()
     grain_l = noise_full.point(lambda p: max(240, min(255, int(249 + (p - 128) * 0.052))))
-    grain_rgb = Image.merge("RGB", (grain_l, grain_l, grain_l.point(lambda p: max(235, p - 2))))
+    noise_full.close()
+    grain_b = grain_l.point(lambda p: max(235, p - 2))
+    grain_rgb = Image.merge("RGB", (grain_l, grain_l, grain_b))
+    grain_l.close()
+    grain_b.close()
+    prev = work
     work = ImageChops.multiply(work, grain_rgb)
+    prev.close()
+    grain_rgb.close()
 
     # 2. Warm directional lighting gradient & soft page-edge vignette.
     gw, gh = 48, 68
@@ -508,14 +528,22 @@ def apply_scan_shader(page: Image.Image, seed: Optional[int] = None) -> Image.Im
             if light_px is not None:
                 light_px[x, y] = (r, g, b)
     light_full = light_small.resize((w, h), resample=Image.Resampling.BICUBIC)
+    light_small.close()
+    prev = work
     work = ImageChops.multiply(work, light_full)
+    prev.close()
+    light_full.close()
 
     # 3. Light contrast compression (lifts harsh pure blacks slightly and softens white peaks).
     lut = [int(round(13 + (v / 255.0) * (248 - 13))) for v in range(256)]
+    prev = work
     work = work.point(lut * 3)
+    prev.close()
 
     # 4. Very gentle scanner optical blur.
+    prev = work
     work = work.filter(ImageFilter.GaussianBlur(radius=0.32))
+    prev.close()
 
     # 5. Minimal organic flatbed skew (~0.2–0.5°) with soft edge shadow.
     skew_deg = rng.choice([-1.0, 1.0]) * rng.uniform(0.20, 0.50)
@@ -523,24 +551,35 @@ def apply_scan_shader(page: Image.Image, seed: Optional[int] = None) -> Image.Im
     inset_w = int(round(w * 0.976))
     inset_h = int(round(h * 0.976))
     shrunk = work.resize((inset_w, inset_h), resample=Image.Resampling.BICUBIC)
+    work.close()
 
     canvas = Image.new("RGBA", (w, h), (*backdrop_color, 255))
     shadow_mask = Image.new("L", (inset_w, inset_h), 90)
     shadow_rot = shadow_mask.rotate(skew_deg, resample=Image.Resampling.BICUBIC, expand=True, fillcolor=0)
+    shadow_mask.close()
     shadow_layer = Image.new("RGBA", (w, h), (0, 0, 0, 0))
     sx = (w - shadow_rot.width) // 2 + 7
     sy = (h - shadow_rot.height) // 2 + 10
     shadow_patch = Image.new("RGBA", shadow_rot.size, (52, 48, 42, 0))
     shadow_patch.putalpha(shadow_rot)
+    shadow_rot.close()
     shadow_layer.alpha_composite(shadow_patch, dest=(sx, sy))
-    shadow_layer = shadow_layer.filter(ImageFilter.GaussianBlur(radius=14))
-    canvas = Image.alpha_composite(canvas, shadow_layer)
+    shadow_patch.close()
+    blurred_shadow = shadow_layer.filter(ImageFilter.GaussianBlur(radius=14))
+    shadow_layer.close()
+    canvas.alpha_composite(blurred_shadow)
+    blurred_shadow.close()
 
     page_rgba = shrunk.convert("RGBA")
+    shrunk.close()
     ImageDraw.Draw(page_rgba).rectangle([0, 0, inset_w - 1, inset_h - 1], outline=(194, 190, 182, 220), width=2)
     page_rot = page_rgba.rotate(skew_deg, resample=Image.Resampling.BICUBIC, expand=True, fillcolor=(0, 0, 0, 0))
+    page_rgba.close()
     px = (w - page_rot.width) // 2
     py = (h - page_rot.height) // 2
     canvas.alpha_composite(page_rot, dest=(px, py))
+    page_rot.close()
 
-    return canvas.convert("RGB")
+    result = canvas.convert("RGB")
+    canvas.close()
+    return result

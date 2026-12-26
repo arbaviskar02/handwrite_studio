@@ -424,6 +424,117 @@ class TestPdfExtractionAndGlyphs(unittest.TestCase):
                 self.assertIn(svc, direct_lines)
             self.assertIn("    indentedCode();", direct_lines)
 
+    def test_day3_indented_jsp_fences_numbered_lists_and_literal_tokens(self) -> None:
+        self.assertEqual(normalize_text_line("☑ Checked ☐ Open ✓ Done"), "[x] Checked [ ] Open [x] Done")
+        self.assertEqual(normalize_text_line("  10.  Tenth item"), "10. Tenth item")
+        self.assertEqual(normalize_text_line("  func(10)"), "func(10)")
+
+        md = (
+            "# Day 3 JPA & JSP\n\n"
+            "Date: 2026-12-20\n\n"
+            "1. Entity Mapping\n"
+            "   ```jsp\n"
+            "   @Entity\n"
+            "   @Id\n"
+            '   @Column(name = "user_id")\n'
+            '   @OneToMany(mappedBy = "owner")\n'
+            "   public class User { <%= user.getName() %> }\n"
+            "   ```\n"
+            "2. Rjsp snippet\n"
+            "   rjsp\n"
+            "   ```\n"
+            '   <%= request.getParameter("id") %>\n'
+            "   ```\n"
+            "3. Java label\n"
+            "   java\n"
+            "   ```\n"
+            "   int x = 1;\n"
+            "   ```\n"
+            "4. Plain text label\n"
+            "   text\n"
+            "   ```\n"
+            "   plain_note_line\n"
+            "   ```\n"
+            "5. Diagram label\n"
+            "   diagram\n"
+            "   ```\n"
+            "   [A] --> [B]\n"
+            "   ```\n"
+            "6. Mindmap label\n"
+            "   mindmap\n"
+            "   ```\n"
+            "   Root\n"
+            "     LeafOne\n"
+            "   ```\n"
+            "7. Seventh item\n"
+            "8. Eighth item\n"
+            "9. Ninth item\n"
+            "10. Tenth item\n"
+            "11. Eleventh item\n"
+            "12. Twelfth item\n"
+        )
+        cfg = RenderConfig(
+            font_slot="blend",
+            font_mode="element",
+            ink_preset="dark_gel",
+            paper_preset="ruled",
+            title="Day 3 Notes",
+            date_text="2026-12-26",
+            page_numbers=True,
+            footer=True,
+            seed=42,
+            offline=True,
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            renderer = HandwritingRenderer(cfg)
+            page_paths, sections = renderer.render_blocks_to_spool(parse_markdown(md), Path(tmp))
+            out_pdf = Path(tmp) / "day3.pdf"
+            from src.pdf_builder import save_spooled_pages_as_pdf
+
+            save_spooled_pages_as_pdf(page_paths, out_pdf, page_sections=sections, delete_source_paths=True)
+            blocks = extract_pdf_text_blocks(out_pdf)
+
+        # Page 1 CLI header Date: suppressed because Markdown declares Date: 2026-12-20.
+        self.assertFalse(any("Date:" in ln for ln in blocks[0][0].splitlines()))
+
+        all_body_lines = []
+        for pb in blocks:
+            all_body_lines.extend(pb[1].splitlines())
+        body_text = "\n".join(all_body_lines)
+
+        # Fence labels must never appear in body text lines (standalone or trailing on list items).
+        for fence_lbl in ("java", "jsp", "rjsp", "text", "diagram", "mindmap"):
+            self.assertNotIn(fence_lbl, [ln.strip() for ln in all_body_lines])
+        self.assertIn("(2) Rjsp snippet", all_body_lines)
+        self.assertNotIn("rjsp", [ln.strip().lower() for ln in all_body_lines])
+
+        # Numbered list markers 1..12 stay clean with zero checkbox glyph substitutions.
+        self.assertNotIn("☑", body_text)
+        self.assertNotIn("☒", body_text)
+        for expected in (
+            "(1) Entity Mapping",
+            "(2) Rjsp snippet",
+            "(7) Seventh item",
+            "(8) Eighth item",
+            "9. Ninth item",
+            "10. Tenth item",
+            "11. Eleventh item",
+            "12. Twelfth item",
+        ):
+            self.assertIn(expected, all_body_lines, f"Missing marker line: {expected!r}")
+
+        # Literal @Id, @Column, <%= ... %>, mappedBy, =, and braces survive verbatim (and dedented cleanly).
+        for literal in (
+            "@Entity",
+            "@Id",
+            '@Column(name = "user_id")',
+            '@OneToMany(mappedBy = "owner")',
+            '<%= request.getParameter("id") %>',
+        ):
+            self.assertIn(literal, all_body_lines, f"Missing literal token in PDF 3 Tr text: {literal!r}")
+        unwrapped_body = " ".join(ln.strip() for ln in all_body_lines)
+        self.assertIn("public class User { <%= user.getName() %> }", unwrapped_body)
+
 
 if __name__ == "__main__":
     unittest.main()

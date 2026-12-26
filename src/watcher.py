@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import shutil
+import sys
 import threading
 import time
+import traceback
 from datetime import datetime
 from pathlib import Path
 from typing import Callable, Dict, Optional, Set, Tuple
@@ -120,7 +122,8 @@ class DebouncedNotesHandler(FileSystemEventHandler):
             if self.on_error is not None:
                 self.on_error(file_path, exc)
             else:
-                print(f"[watch][error] Failed to process '{file_path.name}': {exc}")
+                print(f"[watch][error] Failed to process '{file_path.name}': {exc}", file=sys.stderr)
+                traceback.print_exc()
         finally:
             with self._lock:
                 self._processing.discard(file_path)

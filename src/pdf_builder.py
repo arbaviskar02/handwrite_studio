@@ -30,6 +30,13 @@ _CIRCLED_MAP = {
 
 _ASCII_SUBS = {
     **{k: f"({v})" for k, v in _CIRCLED_MAP.items()},
+    "⑨": "(9)",
+    "⑩": "(10)",
+    "☑": "[x]",
+    "☒": "[x]",
+    "☐": "[ ]",
+    "✓": "[x]",
+    "✔": "[x]",
     "—": "-",
     "–": "-",
     "‘": "'",
@@ -41,8 +48,8 @@ _ASCII_SUBS = {
     "\u00a0": " ",
 }
 
-_CIRCLED_SPACE_RE = re.compile(r"\(([1-8])\)(?:[ \t]+(?=\S)|(?=[A-Za-z0-9_]))")
-_LEADING_LIST_MARKER_RE = re.compile(r"^[ \t]*(\([1-8]\)|[1-9][0-9]*\.)[ \t]*")
+_CIRCLED_SPACE_RE = re.compile(r"(?<![A-Za-z0-9_])\(([1-9][0-9]*)\)(?:[ \t]+(?=\S)|(?=[A-Za-z0-9_]))")
+_LEADING_LIST_MARKER_RE = re.compile(r"^[ \t]*(\([1-9][0-9]*\)|[1-9][0-9]*\.)[ \t]*")
 _STREAM_RE = re.compile(rb"<<(?P<dict>.*?)>>\s*stream\r?\n(?P<data>.*?)\r?\n?endstream", re.S)
 _TJ_LITERAL_RE = re.compile(rb"\((?:\\.|[^\\()])*\)\s*Tj")
 _BT_BLOCK_RE = re.compile(rb"\bBT\b(.*?)\bET\b", re.S)
@@ -66,7 +73,7 @@ class PageTextSections:
 
 
 def normalize_text_line(text: str, strip_leading: bool = True) -> str:
-    """Normalize circled list markers and whitespace for clean invisible text extraction."""
+    """Normalize circled/numbered list markers and whitespace for clean invisible text extraction."""
     out: List[str] = []
     for ch in text:
         if ch in _ASCII_SUBS:
@@ -78,8 +85,8 @@ def normalize_text_line(text: str, strip_leading: bool = True) -> str:
     normalized = "".join(out)
     if strip_leading:
         normalized = normalized.lstrip(" \t")
-    # Ensure circled markers ①–⑧ -> (1)–(8) have exactly one space before following item text
-    # while keeping slash pairs like ①/② -> (1)/(2) intact.
+    # Ensure circled markers ①–⑧ -> (1)–(8) (and (1)–(N) prefixes) have exactly one space
+    # before following item text while keeping slash pairs like ①/② -> (1)/(2) intact.
     normalized = _CIRCLED_SPACE_RE.sub(r"(\1) ", normalized)
     if strip_leading:
         m = _LEADING_LIST_MARKER_RE.match(normalized)
@@ -93,7 +100,7 @@ def _normalize_for_pdf_text_layer(text: str, strip_leading: bool = True) -> str:
     return normalize_text_line(text, strip_leading=strip_leading)
 
 
-_LEADING_CIRCLED_ONLY_RE = re.compile(r"^[ \t]+(?=(?:[①-⑧]|\([1-8]\)))")
+_LEADING_CIRCLED_ONLY_RE = re.compile(r"^[ \t]+(?=(?:[①-⑧⑨⑩]|\([1-9][0-9]*\)|[1-9][0-9]*\.[ \t]))")
 
 
 def _write_text_block(
@@ -148,55 +155,89 @@ def _draw_invisible_text_layer(pdf: canvas.Canvas, page_text: str, page_h_pt: fl
     _write_text_block(pdf, raw_lines, x_pt=28.0, y_top_pt=page_h_pt - 24.0, font_size=7.0, leading=9.0, strip_leading=True)
 
 
+PageSource = Union[Image.Image, Path, str]
+
+
 def _encode_page_image(page: Image.Image) -> io.BytesIO:
     """Encode crisp flat/calibration pages as lossless PNG, grainy scans as q=92 JPEG (4:4:4)."""
-    rgb_page = page.convert("RGB")
-    buf = io.BytesIO()
-    rgb_page.save(buf, format="PNG", optimize=True)
-    if buf.tell() > 2_500_000:
-        jpg_buf = io.BytesIO()
-        rgb_page.save(jpg_buf, format="JPEG", quality=92, subsampling=0, optimize=True)
-        if jpg_buf.tell() < buf.tell():
-            jpg_buf.seek(0)
-            return jpg_buf
-    buf.seek(0)
-    return buf
+    owns_rgb = page.mode != "RGB"
+    rgb_page = page.convert("RGB") if owns_rgb else page
+    try:
+        buf = io.BytesIO()
+        rgb_page.save(buf, format="PNG", optimize=True)
+        if buf.tell() > 2_500_000:
+            jpg_buf = io.BytesIO()
+            rgb_page.save(jpg_buf, format="JPEG", quality=92, subsampling=0, optimize=True)
+            if jpg_buf.tell() < buf.tell():
+                buf.close()
+                jpg_buf.seek(0)
+                return jpg_buf
+            jpg_buf.close()
+        buf.seek(0)
+        return buf
+    finally:
+        if owns_rgb:
+            rgb_page.close()
 
 
 def _build_pdf_into_canvas(
     pdf: canvas.Canvas,
-    pages: Sequence[Image.Image],
+    pages: Sequence[PageSource],
     page_texts: Optional[Sequence[str]] = None,
     page_sections: Optional[Sequence[PageTextSections]] = None,
+    delete_source_paths: bool = False,
+    collect_between_pages: bool = False,
 ) -> None:
+    import gc
+
     page_w_pt, page_h_pt = A4
-    for idx, page in enumerate(pages):
-        buf = _encode_page_image(page)
+    for idx, item in enumerate(pages):
+        is_path = isinstance(item, (Path, str))
+        if is_path:
+            src_path = Path(item)
+            with Image.open(src_path) as loaded:
+                buf = _encode_page_image(loaded)
+        else:
+            src_path = None
+            buf = _encode_page_image(item)
+
+        reader = ImageReader(buf)
         pdf.drawImage(
-            ImageReader(buf),
+            reader,
             0,
             0,
             width=page_w_pt,
             height=page_h_pt,
             preserveAspectRatio=False,
         )
+        del reader
+        buf.close()
+        del buf
+
+        if src_path is not None and delete_source_paths:
+            src_path.unlink(missing_ok=True)
+
         if page_sections is not None and idx < len(page_sections):
             _draw_invisible_text_sections(pdf, page_sections[idx], page_h_pt)
         elif page_texts is not None and idx < len(page_texts):
             _draw_invisible_text_layer(pdf, page_texts[idx], page_h_pt)
         pdf.showPage()
+        if collect_between_pages:
+            gc.collect()
 
 
 def save_images_as_pdf(
-    pages: Sequence[Image.Image],
+    pages: Sequence[PageSource],
     output_path: Path,
     title: Optional[str] = None,
     subject: str = "Handwritten notes rendered by handwrite_studio (A4 @ 300 DPI)",
     author: str = "handwrite_studio",
     page_texts: Optional[Sequence[str]] = None,
     page_sections: Optional[Sequence[PageTextSections]] = None,
+    delete_source_paths: bool = False,
+    low_memory: bool = False,
 ) -> Path:
-    """Embed one or more RGB PIL images onto exact physical A4 PDF pages."""
+    """Embed RGB PIL images or disk-backed page PNG paths onto exact physical A4 PDF pages."""
     if not pages:
         raise ValueError("Cannot build PDF: no rendered pages were provided.")
 
@@ -208,20 +249,54 @@ def save_images_as_pdf(
     pdf.setAuthor(author)
     pdf.setSubject(subject)
     pdf.setCreator("handwrite_studio studio PDF builder")
-    _build_pdf_into_canvas(pdf, pages, page_texts=page_texts, page_sections=page_sections)
+    _build_pdf_into_canvas(
+        pdf,
+        pages,
+        page_texts=page_texts,
+        page_sections=page_sections,
+        delete_source_paths=delete_source_paths,
+        collect_between_pages=low_memory,
+    )
     pdf.save()
     return dest
 
 
-def assemble_pdf_bytes(
-    pages: Sequence[Image.Image],
+def save_spooled_pages_as_pdf(
+    page_paths: Sequence[Path],
+    output_path: Path,
     title: Optional[str] = None,
     subject: str = "Handwritten notes rendered by handwrite_studio (A4 @ 300 DPI)",
     author: str = "handwrite_studio",
     page_texts: Optional[Sequence[str]] = None,
     page_sections: Optional[Sequence[PageTextSections]] = None,
+    delete_source_paths: bool = True,
+    low_memory: bool = False,
+) -> Path:
+    """Stream disk-spooled page artifacts into an A4 PDF one image at a time."""
+    return save_images_as_pdf(
+        pages=page_paths,
+        output_path=output_path,
+        title=title,
+        subject=subject,
+        author=author,
+        page_texts=page_texts,
+        page_sections=page_sections,
+        delete_source_paths=delete_source_paths,
+        low_memory=low_memory,
+    )
+
+
+def assemble_pdf_bytes(
+    pages: Sequence[PageSource],
+    title: Optional[str] = None,
+    subject: str = "Handwritten notes rendered by handwrite_studio (A4 @ 300 DPI)",
+    author: str = "handwrite_studio",
+    page_texts: Optional[Sequence[str]] = None,
+    page_sections: Optional[Sequence[PageTextSections]] = None,
+    delete_source_paths: bool = False,
+    low_memory: bool = False,
 ) -> bytes:
-    """Assemble rendered A4 page images into an in-memory PDF (used by ``preview_app.py``)."""
+    """Assemble A4 page images or disk-backed page paths into an in-memory PDF."""
     if not pages:
         raise ValueError("Cannot build PDF: no rendered pages were provided.")
 
@@ -231,7 +306,14 @@ def assemble_pdf_bytes(
     pdf.setAuthor(author)
     pdf.setSubject(subject)
     pdf.setCreator("handwrite_studio preview UI")
-    _build_pdf_into_canvas(pdf, pages, page_texts=page_texts, page_sections=page_sections)
+    _build_pdf_into_canvas(
+        pdf,
+        pages,
+        page_texts=page_texts,
+        page_sections=page_sections,
+        delete_source_paths=delete_source_paths,
+        collect_between_pages=low_memory,
+    )
     pdf.save()
     return out_buf.getvalue()
 
@@ -307,6 +389,7 @@ def extract_pdf_text(source: Union[Path, bytes]) -> List[str]:
 
 
 __all__ = [
+    "PageSource",
     "PageTextSections",
     "PaperLayout",
     "assemble_pdf_bytes",
@@ -315,4 +398,5 @@ __all__ = [
     "normalize_paper_preset",
     "normalize_text_line",
     "save_images_as_pdf",
+    "save_spooled_pages_as_pdf",
 ]

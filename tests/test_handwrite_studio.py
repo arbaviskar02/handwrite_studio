@@ -332,6 +332,8 @@ class TestEndToEndCLIAndPreview(unittest.TestCase):
                 pdf_bytes = resp.read()
                 self.assertTrue(pdf_bytes.startswith(b"%PDF-"))
         finally:
+            server._studio_state.stop_watch()  # type: ignore[attr-defined]
+            server._studio_state.cleanup_sessions()  # type: ignore[attr-defined]
             server.shutdown()
             server.server_close()
             thread.join(timeout=3)

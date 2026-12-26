@@ -9,7 +9,7 @@ from typing import List, Optional, Tuple, Union
 HEADING_RE = re.compile(r"^(#{1,6})\s+(.*?)\s*#*\s*$")
 FENCE_RE = re.compile(r"^[ \t]*(`{3,}|~{3,})[ \t]*([^`\r\n]*?)[ \t]*$")
 _BARE_FENCE_LABEL_RE = re.compile(
-    r"^[ \t]*(?:[-*][ \t]+)?(text|txt|plain|diagram|mindmap|flow|flowchart|ascii|java|jsp|xml|html|css|js|javascript|ts|typescript|python|py|sql|json|bash|sh|yaml|yml|c|cpp)[ \t]*$",
+    r"^[ \t]*(?:[-*][ \t]+)?(text|txt|plain|diagram|mindmap|flow|flowchart|ascii|java|jsp|rjsp|xml|html|css|js|javascript|ts|typescript|python|py|sql|json|bash|sh|yaml|yml|c|cpp)[ \t]*$",
     re.IGNORECASE,
 )
 IMAGE_LINE_RE = re.compile(
@@ -524,6 +524,38 @@ def _starts_structural_block(line: str) -> bool:
     )
 
 
+def _is_bare_fence_label_before_fence(lines: List[str], idx: int) -> bool:
+    """Return True if ``lines[idx]`` is a standalone fence label right before an unlabeled fence."""
+    if not _BARE_FENCE_LABEL_RE.match(lines[idx]):
+        return False
+    look_idx = idx + 1
+    n = len(lines)
+    while look_idx < n and not lines[look_idx].strip():
+        look_idx += 1
+    if look_idx >= n:
+        return False
+    next_fence = FENCE_RE.match(lines[look_idx])
+    return bool(next_fence and not _normalize_fence_language(next_fence.group(2)))
+
+
+def _dedent_fence_lines(code_lines: List[str], fence_line: str) -> List[str]:
+    """Strip common indentation matching an indented opening fence while preserving inner indentation."""
+    expanded_fence = fence_line.expandtabs(4)
+    fence_indent = len(expanded_fence) - len(expanded_fence.lstrip(" "))
+    if fence_indent <= 0:
+        return code_lines
+    out: List[str] = []
+    for raw in code_lines:
+        if not raw.strip():
+            out.append("")
+            continue
+        expanded = raw.expandtabs(4)
+        lead = len(expanded) - len(expanded.lstrip(" "))
+        strip_n = min(fence_indent, lead)
+        out.append(expanded[strip_n:])
+    return out
+
+
 def parse_markdown(text: str) -> List[Block]:
     """Parse Markdown or plain-text notes into structured layout blocks."""
     lines = text.replace("\r\n", "\n").replace("\r", "\n").split("\n")
@@ -557,7 +589,7 @@ def parse_markdown(text: str) -> List[Block]:
             i += 1
             continue
 
-        # Consume standalone fence label lines (e.g. 'text', 'java', '- java', 'jsp', 'xml')
+        # Consume standalone fence label lines (e.g. 'text', 'java', '- java', 'jsp', 'rjsp', 'xml', 'diagram', 'mindmap')
         # immediately preceding an unlabeled opening fence so they never render as body text.
         bare_label_match = _BARE_FENCE_LABEL_RE.match(line)
         if bare_label_match:
@@ -568,6 +600,7 @@ def parse_markdown(text: str) -> List[Block]:
                 next_fence = FENCE_RE.match(lines[look_idx])
                 if next_fence and not _normalize_fence_language(next_fence.group(2)):
                     flush_paragraph()
+                    fence_line = lines[look_idx]
                     fence_marker = next_fence.group(1)
                     fence_char = fence_marker[0]
                     fence_len = len(fence_marker)
@@ -581,13 +614,15 @@ def parse_markdown(text: str) -> List[Block]:
                             break
                         code_lines.append(lines[i])
                         i += 1
-                    blocks.append(CodeBlock(code="\n".join(code_lines), language=language))
+                    dedented = _dedent_fence_lines(code_lines, fence_line)
+                    blocks.append(CodeBlock(code="\n".join(dedented), language=language))
                     continue
 
-        # Fenced code block — verbatim preservation of brackets, quotes, JSP tags, and indentation.
+        # Fenced code block — verbatim preservation of brackets, quotes, JSP tags, and relative indentation.
         fence_match = FENCE_RE.match(line)
         if fence_match:
             flush_paragraph()
+            fence_line = line
             fence_marker = fence_match.group(1)
             fence_char = fence_marker[0]
             fence_len = len(fence_marker)
@@ -601,7 +636,8 @@ def parse_markdown(text: str) -> List[Block]:
                     break
                 code_lines.append(lines[i])
                 i += 1
-            blocks.append(CodeBlock(code="\n".join(code_lines), language=language))
+            dedented = _dedent_fence_lines(code_lines, fence_line)
+            blocks.append(CodeBlock(code="\n".join(dedented), language=language))
             continue
 
         # Heading (#..######).
@@ -665,7 +701,7 @@ def parse_markdown(text: str) -> List[Block]:
             number = CIRCLED_DIGIT_MAP[circled_match.group(2)]
             item_lines = [circled_match.group(3).strip()]
             i += 1
-            while i < n and lines[i].strip() and not _starts_structural_block(lines[i]):
+            while i < n and lines[i].strip() and not _starts_structural_block(lines[i]) and not _is_bare_fence_label_before_fence(lines, i):
                 if lines[i].startswith("  ") or lines[i].startswith("\t"):
                     item_lines.append(lines[i].strip())
                     i += 1
@@ -688,7 +724,7 @@ def parse_markdown(text: str) -> List[Block]:
                 marker = "dot"
             item_lines = [bullet_match.group(3).strip()]
             i += 1
-            while i < n and lines[i].strip() and not _starts_structural_block(lines[i]):
+            while i < n and lines[i].strip() and not _starts_structural_block(lines[i]) and not _is_bare_fence_label_before_fence(lines, i):
                 if lines[i].startswith("  ") or lines[i].startswith("\t"):
                     item_lines.append(lines[i].strip())
                     i += 1
@@ -697,7 +733,7 @@ def parse_markdown(text: str) -> List[Block]:
             blocks.append(BulletItemBlock(spans=parse_inline(" ".join(item_lines)), indent=indent, marker=marker))
             continue
 
-        # Ordered numbered list (1., 2., 3)...).
+        # Ordered numbered list (1., 2., ..., N.).
         num_match = NUMBERED_RE.match(line)
         if num_match:
             flush_paragraph()
@@ -705,13 +741,20 @@ def parse_markdown(text: str) -> List[Block]:
             number = int(num_match.group(2))
             item_lines = [num_match.group(3).strip()]
             i += 1
-            while i < n and lines[i].strip() and not _starts_structural_block(lines[i]):
+            while i < n and lines[i].strip() and not _starts_structural_block(lines[i]) and not _is_bare_fence_label_before_fence(lines, i):
                 if lines[i].startswith("  ") or lines[i].startswith("\t"):
                     item_lines.append(lines[i].strip())
                     i += 1
                 else:
                     break
-            blocks.append(NumberedItemBlock(number=number, spans=parse_inline(" ".join(item_lines)), indent=indent, circled=True))
+            blocks.append(
+                NumberedItemBlock(
+                    number=number,
+                    spans=parse_inline(" ".join(item_lines)),
+                    indent=indent,
+                    circled=(1 <= number <= 8),
+                )
+            )
             continue
 
         paragraph_buf.append(line)
