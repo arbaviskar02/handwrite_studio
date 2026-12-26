@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import re
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Dict, List, Optional, Sequence, Tuple
@@ -36,6 +37,57 @@ from .parser import (
 )
 from .physics import HandwritingPhysics
 from .pdf_builder import PageTextSections, normalize_text_line
+
+_DATE_PREFIX_RE = re.compile(r"^\s*date\s*:\s*", re.IGNORECASE)
+
+
+def _normalize_date_text(raw: Optional[str]) -> Optional[str]:
+    """Strip accidental leading 'Date:' prefixes so headers never show 'Date: Date: ...'."""
+    if raw is None:
+        return None
+    cleaned = _DATE_PREFIX_RE.sub("", raw.strip()).strip()
+    return cleaned or None
+
+
+def _doc_has_matching_header_date(blocks: Sequence[Block], date_text: Optional[str]) -> bool:
+    """Return True if the document already opens with a matching ``Date: <date>`` header line."""
+    if not date_text:
+        return False
+    target = date_text.strip().lower()
+    pattern = re.compile(rf"\bdate\s*:\s*{re.escape(target)}\b", re.IGNORECASE)
+    for block in list(blocks)[:4]:
+        if isinstance(block, (HeadingBlock, ParagraphBlock)):
+            text = "".join(s.text for s in block.spans)
+            if pattern.search(text):
+                return True
+    return False
+
+
+def _underline_segments(
+    x0: float,
+    x1: float,
+    code_pill_rects: Sequence[Tuple[float, float, float]],
+    gap_pad: float = 5.0,
+) -> List[Tuple[float, float]]:
+    """Split an underline span [x0, x1] so strokes never cut across inline code pill boxes."""
+    if x1 <= x0:
+        return []
+    if not code_pill_rects:
+        return [(x0, x1)]
+    cuts = sorted((px0 - gap_pad, px1 + gap_pad) for px0, px1, _ in code_pill_rects)
+    segments: List[Tuple[float, float]] = []
+    cur = x0
+    for cx0, cx1 in cuts:
+        if cx1 <= cur:
+            continue
+        if cx0 > cur + 2.0:
+            segments.append((cur, min(x1, cx0)))
+        cur = max(cur, cx1)
+        if cur >= x1:
+            break
+    if cur < x1 - 2.0:
+        segments.append((cur, x1))
+    return segments
 
 
 @dataclass(frozen=True)
@@ -268,8 +320,10 @@ class HandwritingRenderer:
                 text_target=page.header_lines,
             )
 
-        if self.config.date_text:
-            date_label = f"Date: {self.config.date_text}"
+        clean_date = _normalize_date_text(self.config.date_text)
+        show_date = bool(clean_date) and not (len(self.pages) == 0 and getattr(self, "_suppress_page1_date", False))
+        if show_date and clean_date:
+            date_label = f"Date: {clean_date}"
             date_w = self._measure_text(date_label, self.meta_font)
             date_x = self.layout.right_px - reserve_right - date_w - 16.0
             self._draw_styled_run(
@@ -330,13 +384,14 @@ class HandwritingRenderer:
                 text_target=page.footer_lines,
             )
 
-        if self.config.date_text:
-            dw = self._measure_text(self.config.date_text, self.meta_font)
+        clean_date = _normalize_date_text(self.config.date_text)
+        if clean_date:
+            dw = self._measure_text(clean_date, self.meta_font)
             cx = (self.layout.left_px + self.layout.right_px - dw) / 2.0
             if not left_label or cx > self.layout.left_px + self._measure_text(left_label, self.meta_font) + 40.0:
                 self._draw_styled_run(
                     page,
-                    spans=[InlineSpan(text=self.config.date_text)],
+                    spans=[InlineSpan(text=clean_date)],
                     start_x=cx,
                     baseline_y=footer_baseline,
                     font=self.meta_font,
@@ -498,6 +553,7 @@ class HandwritingRenderer:
         record_text: bool = True,
         text_target: Optional[List[str]] = None,
         text_prefix: str = "",
+        code_pill_rects: Optional[List[Tuple[float, float, float]]] = None,
     ) -> float:
         x = start_x
         if record_text:
@@ -519,6 +575,8 @@ class HandwritingRenderer:
         code_start_x: Optional[float] = None
         ul_start_x: Optional[float] = None
         circle_start_x: Optional[float] = None
+        pill_pad_x = max(10.0, font.size * 0.16)
+        pill_outer_gap = max(6.0, font.size * 0.10)
 
         tint_draw = ImageDraw.Draw(page.tint, "RGBA")
         ink_draw = ImageDraw.Draw(page.ink, "RGBA")
@@ -537,17 +595,20 @@ class HandwritingRenderer:
             hl_start_x = None
             hl_active_color = None
 
-        def flush_code_bg(end_x: float) -> None:
+        def flush_code_bg(end_x: float) -> float:
             nonlocal code_start_x
             if code_start_x is not None and end_x > code_start_x + 2.0:
-                pad_x = 6.0
-                fill_col: RGBA = (224, 229, 238, 126)
-                tint_draw.rounded_rectangle(
-                    [code_start_x - pad_x, baseline_y - font.size * 0.78, end_x + pad_x, baseline_y + font.size * 0.28],
-                    radius=5,
-                    fill=fill_col,
-                )
-                code_start_x = None
+                px0 = code_start_x - pill_pad_x
+                px1 = end_x + pill_pad_x
+                py0 = baseline_y - font.size * 0.78
+                py1 = baseline_y + font.size * 0.29
+                fill_col: RGBA = (224, 229, 238, 134)
+                tint_draw.rounded_rectangle([px0, py0, px1, py1], radius=6, fill=fill_col)
+                if code_pill_rects is not None:
+                    code_pill_rects.append((px0, px1, py1))
+                end_x += pill_outer_gap
+            code_start_x = None
+            return end_x
 
         def flush_underline(end_x: float) -> None:
             nonlocal ul_start_x
@@ -594,9 +655,11 @@ class HandwritingRenderer:
 
             if span.code and not code_mode:
                 if code_start_x is None:
+                    if x > start_x + 1.0:
+                        x += pill_outer_gap
                     code_start_x = x
             elif code_start_x is not None:
-                flush_code_bg(x)
+                x = flush_code_bg(x)
 
             if span.underline:
                 if ul_start_x is None:
@@ -677,7 +740,7 @@ class HandwritingRenderer:
                 char_idx += 1
 
         flush_highlight(x)
-        flush_code_bg(x)
+        x = flush_code_bg(x)
         flush_underline(x)
         x = flush_circle(x)
         return x
@@ -729,6 +792,7 @@ class HandwritingRenderer:
                 )
                 for s in spans_line
             ]
+            pill_rects: List[Tuple[float, float, float]] = []
             end_x = self._draw_styled_run(
                 page,
                 styled_spans,
@@ -736,16 +800,31 @@ class HandwritingRenderer:
                 baseline_y=baseline_y,
                 font=font,
                 rgb_override=rgb_override,
+                code_pill_rects=pill_rects,
             )
-            # Clear descenders cleanly before drawing heading underlines.
+            # Clear descenders and inline code pill backgrounds cleanly before drawing heading underlines.
             ul_y = baseline_y + max(13.0, font.size * 0.22)
-            if underline_kind == "double":
-                self.physics.draw_double_underline(ink_draw, start_x - 2.0, end_x + 8.0, ul_y, ul_color, width=4, gap=8.0)
-            elif underline_kind == "wavy":
-                self.physics.draw_wavy_underline(ink_draw, start_x - 2.0, end_x + 6.0, ul_y + 2.0, ul_color, width=3, wave_amp=3.4, wavelength=24.0)
-            else:
-                self.physics.draw_hand_line(ink_draw, start_x, ul_y, end_x + 4.0, ul_y, ul_color, width=2, amplitude=1.1)
-            self._advance_lines(page, 1.22 if block.level == 1 else 1.05)
+            if pill_rects:
+                max_pill_bot = max(py1 for _, _, py1 in pill_rects)
+                ul_y = max(ul_y, max_pill_bot + 9.0)
+            segments = _underline_segments(start_x - 2.0, end_x + 8.0, pill_rects, gap_pad=5.0)
+            for seg_x0, seg_x1 in segments:
+                if underline_kind == "double":
+                    self.physics.draw_double_underline(ink_draw, seg_x0, seg_x1, ul_y, ul_color, width=4, gap=8.0)
+                elif underline_kind == "wavy":
+                    self.physics.draw_wavy_underline(ink_draw, seg_x0, seg_x1, ul_y + 2.0, ul_color, width=3, wave_amp=3.4, wavelength=24.0)
+                else:
+                    self.physics.draw_hand_line(ink_draw, seg_x0, ul_y, seg_x1, ul_y, ul_color, width=2, amplitude=1.1)
+            self._heading_underlines.append(
+                {
+                    "text": "".join(s.text for s in styled_spans),
+                    "baseline_y": baseline_y,
+                    "ul_y": ul_y,
+                    "pill_rects": pill_rects,
+                    "segments": segments,
+                }
+            )
+            self._advance_lines(page, (1.30 if pill_rects else 1.22) if block.level == 1 else (1.14 if pill_rects else 1.05))
 
         self._advance_lines(page, extra_bottom)
 
@@ -1151,6 +1230,9 @@ class HandwritingRenderer:
     def render_blocks_with_sections(self, blocks: Sequence[Block]) -> Tuple[List[Image.Image], List[PageTextSections]]:
         """Render parsed Markdown blocks and return ``(page_images, per_page_text_sections)``."""
         self.pages = []
+        self._heading_underlines: List[Dict[str, object]] = []
+        clean_date = _normalize_date_text(self.config.date_text)
+        self._suppress_page1_date = _doc_has_matching_header_date(blocks, clean_date)
         self._new_page()
 
         for block in blocks:
