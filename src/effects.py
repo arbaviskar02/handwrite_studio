@@ -458,7 +458,9 @@ def draw_chisel_highlighter_stroke(
     )
 
     # Slight horizontal feathering blur at stroke boundaries.
-    mask = mask.filter(ImageFilter.GaussianBlur(radius=1.6))
+    raw_mask = mask
+    mask = raw_mask.filter(ImageFilter.GaussianBlur(radius=1.6))
+    raw_mask.close()
 
     # Compute white-relative multiply tint patch so repeated strokes blend realistically.
     r, g, b = color[0], color[1], color[2]
@@ -466,10 +468,16 @@ def draw_chisel_highlighter_stroke(
     tint_patch = Image.new("RGB", (pw, ph), (r, g, b))
     white_patch = Image.new("RGB", (pw, ph), (255, 255, 255))
     blended = Image.composite(tint_patch, white_patch, mask)
+    tint_patch.close()
+    white_patch.close()
+    mask.close()
 
     existing = overlay_white_rgb.crop((sx0, sy0, sx1, sy1))
     multiplied = ImageChops.multiply(existing, blended)
+    existing.close()
+    blended.close()
     overlay_white_rgb.paste(multiplied, (sx0, sy0))
+    multiplied.close()
 
 
 MAX_SCAN_DIM_PX = 4500

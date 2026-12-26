@@ -827,8 +827,11 @@ def _render_mindmap(
         ratio = max_width / float(canvas_w)
         new_w = int(round(canvas_w * ratio))
         new_h = max(1, int(round(canvas_h * ratio)))
-        tint = tint.resize((new_w, new_h), Image.Resampling.LANCZOS)
-        ink_img = ink_img.resize((new_w, new_h), Image.Resampling.LANCZOS)
+        prev_tint, prev_ink = tint, ink_img
+        tint = prev_tint.resize((new_w, new_h), Image.Resampling.LANCZOS)
+        ink_img = prev_ink.resize((new_w, new_h), Image.Resampling.LANCZOS)
+        prev_tint.close()
+        prev_ink.close()
         canvas_w, canvas_h = new_w, new_h
 
     return DiagramRenderResult(
@@ -1038,8 +1041,13 @@ def _render_ascii_boxes(
     """Render nested ``+---+`` ASCII containers as hand-sketched boxes with inner arrow steps."""
     text_lines: List[str] = []
 
+    measure_memo: Dict[int, Tuple[float, float, List[str], List[Tuple[str, bool]]]] = {}
+
     def measure_box(box: AsciiBox, depth: int) -> Tuple[float, float, List[str], List[Tuple[str, bool]]]:
         """Return (w, h, header_lines, step_items) where step_items are (label, followed_by_arrow)."""
+        cached = measure_memo.get(id(box))
+        if cached is not None:
+            return cached
         headers: List[str] = []
         steps: List[Tuple[str, bool]] = []
         pending_arrow = False
@@ -1079,7 +1087,9 @@ def _render_ascii_boxes(
                 ch = sum(d[1] for d in child_dims) + 42.0 * (len(child_dims) - 1)
             total_w = max(280.0, max(head_w, cw) + inner_pad_x * 2)
             total_h = max(120.0, head_h + ch + inner_pad_y * 2)
-            return total_w, total_h, headers, steps
+            res = (total_w, total_h, headers, steps)
+            measure_memo[id(box)] = res
+            return res
 
         # Leaf box: either step flow with arrows or clean centered label lines.
         has_arrows = any(flag for _, flag in steps)
@@ -1090,12 +1100,16 @@ def _render_ascii_boxes(
             arrow_gap = 56.0
             tot_h = head_h + len(steps) * pill_h + sum(arrow_gap for _, has_a in steps if has_a) + sum(18.0 for _, has_a in steps[:-1] if not has_a) + inner_pad_y * 2
             tot_w = max(pill_w + inner_pad_x * 2, head_w + inner_pad_x * 2)
-            return tot_w, tot_h, headers, steps
+            res = (tot_w, tot_h, headers, steps)
+            measure_memo[id(box)] = res
+            return res
 
         line_w = max((_text_size(s[0], label_font)[0] for s in steps), default=90.0)
         tot_w = max(240.0, max(line_w, head_w) + inner_pad_x * 2)
         tot_h = max(108.0, head_h + len(steps) * label_font.size * 1.38 + inner_pad_y * 2)
-        return tot_w, tot_h, headers, steps
+        res = (tot_w, tot_h, headers, steps)
+        measure_memo[id(box)] = res
+        return res
 
     root_dims = [measure_box(r, 0) for r in roots]
     same_row_roots = len(roots) > 1 and max(r.y0 for r in roots) < min(r.y1 for r in roots)
@@ -1216,8 +1230,11 @@ def _render_ascii_boxes(
         ratio = max_width / float(canvas_w)
         new_w = int(round(canvas_w * ratio))
         new_h = max(1, int(round(canvas_h * ratio)))
-        tint = tint.resize((new_w, new_h), Image.Resampling.LANCZOS)
-        ink_img = ink_img.resize((new_w, new_h), Image.Resampling.LANCZOS)
+        prev_tint, prev_ink = tint, ink_img
+        tint = prev_tint.resize((new_w, new_h), Image.Resampling.LANCZOS)
+        ink_img = prev_ink.resize((new_w, new_h), Image.Resampling.LANCZOS)
+        prev_tint.close()
+        prev_ink.close()
         canvas_w, canvas_h = new_w, new_h
 
     return DiagramRenderResult(

@@ -158,11 +158,42 @@ class TestLowMemorySpooling(unittest.TestCase):
 
     def test_multipage_peak_rss_stays_bounded(self) -> None:
         probe = (
-            "import json, resource, sys, tempfile\n"
+            "import json, sys, tempfile, tracemalloc\n"
             "from pathlib import Path\n"
             "from src.parser import parse_markdown\n"
             "from src.renderer import HandwritingRenderer, RenderConfig\n"
             "from src.pdf_builder import save_spooled_pages_as_pdf\n"
+            "def peak_rss_mb():\n"
+            "    if sys.platform == 'win32':\n"
+            "        import ctypes\n"
+            "        from ctypes import wintypes\n"
+            "        class PROCESS_MEMORY_COUNTERS(ctypes.Structure):\n"
+            "            _fields_ = [\n"
+            "                ('cb', wintypes.DWORD),\n"
+            "                ('PageFaultCount', wintypes.DWORD),\n"
+            "                ('PeakWorkingSetSize', ctypes.c_size_t),\n"
+            "                ('WorkingSetSize', ctypes.c_size_t),\n"
+            "                ('QuotaPeakPagedPoolUsage', ctypes.c_size_t),\n"
+            "                ('QuotaPagedPoolUsage', ctypes.c_size_t),\n"
+            "                ('QuotaPeakNonPagedPoolUsage', ctypes.c_size_t),\n"
+            "                ('QuotaNonPagedPoolUsage', ctypes.c_size_t),\n"
+            "                ('PagefileUsage', ctypes.c_size_t),\n"
+            "                ('PeakPagefileUsage', ctypes.c_size_t),\n"
+            "            ]\n"
+            "        pmc = PROCESS_MEMORY_COUNTERS()\n"
+            "        pmc.cb = ctypes.sizeof(pmc)\n"
+            "        k32 = ctypes.WinDLL('kernel32', use_last_error=True)\n"
+            "        k32.GetCurrentProcess.restype = wintypes.HANDLE\n"
+            "        k32.K32GetProcessMemoryInfo.argtypes = [wintypes.HANDLE, ctypes.POINTER(PROCESS_MEMORY_COUNTERS), wintypes.DWORD]\n"
+            "        k32.K32GetProcessMemoryInfo.restype = wintypes.BOOL\n"
+            "        if k32.K32GetProcessMemoryInfo(k32.GetCurrentProcess(), ctypes.byref(pmc), pmc.cb):\n"
+            "            return pmc.PeakWorkingSetSize / (1024.0 * 1024.0)\n"
+            "        _, peak = tracemalloc.get_traced_memory()\n"
+            "        return peak / (1024.0 * 1024.0)\n"
+            "    import resource\n"
+            "    return resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024.0\n"
+            "if sys.platform == 'win32':\n"
+            "    tracemalloc.start()\n"
             "n = int(sys.argv[1])\n"
             "md = '\\n\\n'.join(f'# Page {i}\\n\\n' + '\\n\\n'.join(f'Line {i}.{j}: `code_{j}()` ==hl==' for j in range(28)) for i in range(n))\n"
             "cfg = RenderConfig(font_slot='blend', font_mode='element', ink_preset='dark_gel', paper_preset='ruled', page_numbers=True, footer=True, low_memory=True, seed=11, offline=True)\n"
@@ -170,7 +201,7 @@ class TestLowMemorySpooling(unittest.TestCase):
             "with tempfile.TemporaryDirectory() as tmp:\n"
             "    paths, secs = r.render_blocks_to_spool(parse_markdown(md), Path(tmp))\n"
             "    save_spooled_pages_as_pdf(paths, Path(tmp) / 'out.pdf', page_sections=secs, delete_source_paths=True, low_memory=True)\n"
-            "rss_mb = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024.0\n"
+            "rss_mb = peak_rss_mb()\n"
             "print(json.dumps({'pages': r.page_count, 'max_active': r._max_concurrent_active_pages, 'rss_mb': round(rss_mb, 2)}))\n"
         )
         small = json.loads(subprocess.check_output([sys.executable, "-c", probe, "2"], cwd=REPO_ROOT, text=True))
@@ -187,6 +218,50 @@ class TestLowMemorySpooling(unittest.TestCase):
             160.0,
             f"Peak RSS scaled with page count: small={small}, large={large}, delta_mb={delta_mb:.2f}",
         )
+
+    def test_wrap_code_lines_no_infinite_loop_on_long_tokens(self) -> None:
+        cfg = RenderConfig(font_slot="blend", font_mode="element", font_size_px=54, ink_preset="dark_gel", offline=True)
+        r = HandwritingRenderer(cfg)
+
+        cases = [
+            "a" * 5000,
+            "    " + ("b" * 5000),
+            "    @Column(name=\"very_long_column_name_without_spaces_1234567890_abcdefghijklmnopqrstuvwxyz\")",
+            "        " + "prefix " + ("x" * 200),
+            " " * 120,
+        ]
+        for raw in cases:
+            wrapped = r._wrap_code_lines(raw, max_chars=36)
+            self.assertGreaterEqual(len(wrapped), 1)
+            self.assertLess(len(wrapped), 200, f"Unexpected runaway wrap count for len={len(raw)}: {len(wrapped)}")
+            for line in wrapped:
+                self.assertLessEqual(len(line), 36)
+        # Non-whitespace characters must all survive wrapping without dropping tokens.
+        long_token = "    " + ("Z" * 120)
+        joined = "".join(ln.strip() for ln in r._wrap_code_lines(long_token, max_chars=24))
+        self.assertEqual(joined, "Z" * 120)
+
+    def test_runaway_page_safeguard_and_font_manager_lru_bound(self) -> None:
+        from unittest.mock import patch
+        import src.renderer as renderer_mod
+
+        md = _multipage_markdown(4)
+        cfg = RenderConfig(font_slot="blend", font_mode="element", ink_preset="dark_gel", paper_preset="ruled", offline=True)
+        r = HandwritingRenderer(cfg)
+        with tempfile.TemporaryDirectory() as tmp, patch.object(renderer_mod, "MAX_PAGES_PER_DOC", 2):
+            with self.assertRaises(RuntimeError) as ctx:
+                r.render_blocks_to_spool(parse_markdown(md), Path(tmp))
+        msg = str(ctx.exception)
+        self.assertIn("limit=2", msg)
+        self.assertIn("block=", msg)
+        self.assertIn("cursor_y=", msg)
+        self.assertIn("max_width=", msg)
+
+        fm = FontManager(offline=True, max_cache_size=4)
+        body_rf = fm.resolve_slot("blend")
+        for sz in range(20, 32):
+            fm.load(body_rf.path, sz, variable_weight=body_rf.spec.variable_weight)
+        self.assertEqual(len(fm._font_cache), 4)
 
     def test_pixel_dimension_guards_and_traceback_logging(self) -> None:
         import io

@@ -6,7 +6,7 @@ import json
 import os
 import shutil
 import struct
-from collections import deque
+from collections import OrderedDict, deque
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Dict, List, Optional, Sequence, Set, Tuple
@@ -670,11 +670,13 @@ class FontManager:
         cache_dir: Optional[Path] = None,
         offline: bool = False,
         config_path: Optional[Path] = None,
+        max_cache_size: int = 64,
     ) -> None:
         self.cache_dir = Path(cache_dir).expanduser().resolve() if cache_dir else default_cache_dir()
         self.offline = offline
         self.config: FontsConfig = load_fonts_config(config_path)
-        self._font_cache: Dict[Tuple[str, int, Optional[int]], ImageFont.FreeTypeFont] = {}
+        self._max_cache_size = max(1, int(max_cache_size))
+        self._font_cache: "OrderedDict[Tuple[str, int, Optional[int]], ImageFont.FreeTypeFont]" = OrderedDict()
 
     def resolve_preset_path(self, preset: str) -> Tuple[Path, FontSpec, bool]:
         """Return ``(path, spec, used_fallback)`` for a named handwriting preset."""
@@ -849,6 +851,7 @@ class FontManager:
         key = (str(font_path), clamped_size, variable_weight)
         cached = self._font_cache.get(key)
         if cached is not None:
+            self._font_cache.move_to_end(key)
             return cached
         try:
             font = ImageFont.truetype(str(font_path), size=clamped_size)
@@ -856,6 +859,8 @@ class FontManager:
             raise FontUnavailableError(f"Unable to open font '{font_path}': {exc}") from exc
         _apply_variable_weight(font, variable_weight)
         self._font_cache[key] = font
+        while len(self._font_cache) > self._max_cache_size:
+            self._font_cache.popitem(last=False)
         return font
 
     def resolve_mono_path(

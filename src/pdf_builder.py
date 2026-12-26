@@ -159,12 +159,12 @@ PageSource = Union[Image.Image, Path, str]
 
 
 def _encode_page_image(page: Image.Image) -> io.BytesIO:
-    """Encode crisp flat/calibration pages as lossless PNG, grainy scans as q=92 JPEG (4:4:4)."""
+    """Encode crisp flat/calibration pages as lossless PNG (cl=3), grainy scans as q=92 JPEG (4:4:4)."""
     owns_rgb = page.mode != "RGB"
     rgb_page = page.convert("RGB") if owns_rgb else page
     try:
         buf = io.BytesIO()
-        rgb_page.save(buf, format="PNG", optimize=True)
+        rgb_page.save(buf, format="PNG", compress_level=3)
         if buf.tell() > 2_500_000:
             jpg_buf = io.BytesIO()
             rgb_page.save(jpg_buf, format="JPEG", quality=92, subsampling=0, optimize=True)
@@ -180,6 +180,16 @@ def _encode_page_image(page: Image.Image) -> io.BytesIO:
             rgb_page.close()
 
 
+def _write_temp_jpeg(page: Image.Image, target_path: Path) -> None:
+    owns_rgb = page.mode != "RGB"
+    rgb_page = page.convert("RGB") if owns_rgb else page
+    try:
+        rgb_page.save(target_path, format="JPEG", quality=92, subsampling=0, optimize=True)
+    finally:
+        if owns_rgb:
+            rgb_page.close()
+
+
 def _build_pdf_into_canvas(
     pdf: canvas.Canvas,
     pages: Sequence[PageSource],
@@ -189,41 +199,97 @@ def _build_pdf_into_canvas(
     collect_between_pages: bool = False,
 ) -> None:
     import gc
+    import tempfile
 
     page_w_pt, page_h_pt = A4
-    for idx, item in enumerate(pages):
-        is_path = isinstance(item, (Path, str))
-        if is_path:
-            src_path = Path(item)
-            with Image.open(src_path) as loaded:
-                buf = _encode_page_image(loaded)
-        else:
-            src_path = None
-            buf = _encode_page_image(item)
+    with tempfile.TemporaryDirectory(prefix="handwrite_pdf_tmp_") as enc_tmp:
+        enc_dir = Path(enc_tmp)
+        for idx, item in enumerate(pages):
+            is_path = isinstance(item, (Path, str))
+            tmp_jpg: Optional[Path] = None
+            buf: Optional[io.BytesIO] = None
+            reader: Optional[ImageReader] = None
+            src_path: Optional[Path] = Path(item) if is_path else None
 
-        reader = ImageReader(buf)
-        pdf.drawImage(
-            reader,
-            0,
-            0,
-            width=page_w_pt,
-            height=page_h_pt,
-            preserveAspectRatio=False,
-        )
-        del reader
-        buf.close()
-        del buf
+            try:
+                if src_path is not None and src_path.is_file() and src_path.stat().st_size > 2_500_000:
+                    # Large/scanned page PNG -> encode directly to a temp JPEG file and pass the path
+                    # to ReportLab so PDFImageXObject.loadImageFromJPEG skips the 26 MB RGB decode.
+                    tmp_jpg = enc_dir / f"p_{idx:04d}.jpg"
+                    with Image.open(src_path) as loaded:
+                        _write_temp_jpeg(loaded, tmp_jpg)
+                    pdf.drawImage(
+                        str(tmp_jpg),
+                        0,
+                        0,
+                        width=page_w_pt,
+                        height=page_h_pt,
+                        preserveAspectRatio=False,
+                    )
+                else:
+                    if src_path is not None:
+                        with Image.open(src_path) as loaded:
+                            buf = _encode_page_image(loaded)
+                    else:
+                        buf = _encode_page_image(item)
 
-        if src_path is not None and delete_source_paths:
-            src_path.unlink(missing_ok=True)
+                    # Detect JPEG header (FF D8) and pass a filename path to skip getRGBData() decoding.
+                    head = buf.getvalue()[:2]
+                    if head == b"\xff\xd8":
+                        tmp_jpg = enc_dir / f"p_{idx:04d}.jpg"
+                        tmp_jpg.write_bytes(buf.getvalue())
+                        buf.close()
+                        buf = None
+                        pdf.drawImage(
+                            str(tmp_jpg),
+                            0,
+                            0,
+                            width=page_w_pt,
+                            height=page_h_pt,
+                            preserveAspectRatio=False,
+                        )
+                    else:
+                        buf.seek(0)
+                        reader = ImageReader(buf)
+                        pdf.drawImage(
+                            reader,
+                            0,
+                            0,
+                            width=page_w_pt,
+                            height=page_h_pt,
+                            preserveAspectRatio=False,
+                        )
+            finally:
+                if reader is not None:
+                    rfp = getattr(reader, "fp", None)
+                    if rfp is not None:
+                        try:
+                            rfp.close()
+                        except Exception:
+                            pass
+                    rimg = getattr(reader, "_image", None)
+                    if rimg is not None:
+                        try:
+                            rimg.close()
+                        except Exception:
+                            pass
+                    del reader
+                if buf is not None:
+                    buf.close()
+                    del buf
+                if tmp_jpg is not None:
+                    tmp_jpg.unlink(missing_ok=True)
 
-        if page_sections is not None and idx < len(page_sections):
-            _draw_invisible_text_sections(pdf, page_sections[idx], page_h_pt)
-        elif page_texts is not None and idx < len(page_texts):
-            _draw_invisible_text_layer(pdf, page_texts[idx], page_h_pt)
-        pdf.showPage()
-        if collect_between_pages:
-            gc.collect()
+            if src_path is not None and delete_source_paths:
+                src_path.unlink(missing_ok=True)
+
+            if page_sections is not None and idx < len(page_sections):
+                _draw_invisible_text_sections(pdf, page_sections[idx], page_h_pt)
+            elif page_texts is not None and idx < len(page_texts):
+                _draw_invisible_text_layer(pdf, page_texts[idx], page_h_pt)
+            pdf.showPage()
+            if collect_between_pages:
+                gc.collect()
 
 
 def save_images_as_pdf(

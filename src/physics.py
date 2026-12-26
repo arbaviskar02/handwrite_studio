@@ -289,20 +289,28 @@ class HandwritingPhysics:
             shift = max(1, int(round(ink.bold_offset)))
             bmask1 = Image.new("L", (gw, gh), 0)
             ImageDraw.Draw(bmask1).text((origin_x + shift, origin_y), char, fill=245, font=font, anchor="ls")
-            mask = ImageChops.lighter(mask, bmask1)
+            prev = mask
+            mask = ImageChops.lighter(prev, bmask1)
+            prev.close()
+            bmask1.close()
             bmask2 = Image.new("L", (gw, gh), 0)
             ImageDraw.Draw(bmask2).text((origin_x, origin_y + 1), char, fill=175, font=font, anchor="ls")
-            mask = ImageChops.lighter(mask, bmask2)
+            prev = mask
+            mask = ImageChops.lighter(prev, bmask2)
+            prev.close()
+            bmask2.close()
 
         if italic:
             shear = 0.21
             new_w = gw + int(math.ceil(gh * shear))
-            mask = mask.transform(
+            prev = mask
+            mask = prev.transform(
                 (new_w, gh),
                 Image.Transform.AFFINE,
                 (1.0, shear, -gh * shear * 0.5, 0.0, 1.0, 0.0),
                 resample=Image.Resampling.BICUBIC,
             )
+            prev.close()
             origin_x = int(round(origin_x + (gh * shear * 0.5) - (origin_y * shear)))
             gw = new_w
 
@@ -321,11 +329,16 @@ class HandwritingPhysics:
         if ink.stroke_bleed > 0.05:
             bleed = mask.filter(ImageFilter.GaussianBlur(radius=0.55))
             combined = Image.eval(bleed, lambda p: int(p * ink.stroke_bleed))
-            mask = Image.composite(mask, combined, mask)
+            bleed.close()
+            prev = mask
+            mask = Image.composite(prev, combined, prev)
+            prev.close()
+            combined.close()
 
         if abs(angle_deg) > 0.02:
             cx, cy = gw / 2.0, gh / 2.0
             rotated_mask = mask.rotate(angle_deg, resample=Image.Resampling.BICUBIC, expand=True, fillcolor=0)
+            mask.close()
             rw, rh = rotated_mask.size
             rad = -math.radians(angle_deg)
             ox, oy = origin_x - cx, origin_y - cy
@@ -335,10 +348,13 @@ class HandwritingPhysics:
 
         if alpha < 255:
             scale = alpha / 255.0
-            mask = mask.point(lambda p: int(p * scale))
+            prev = mask
+            mask = prev.point(lambda p: int(p * scale))
+            prev.close()
 
         glyph_img = Image.new("RGBA", mask.size, (rgb[0], rgb[1], rgb[2], 0))
         glyph_img.putalpha(mask)
+        mask.close()
         return glyph_img, origin_x, origin_y
 
 

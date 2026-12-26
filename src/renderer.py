@@ -44,6 +44,7 @@ from .physics import HandwritingPhysics
 from .pdf_builder import PageTextSections, normalize_text_line
 
 _DATE_PREFIX_RE = re.compile(r"^\s*date\s*:\s*", re.IGNORECASE)
+MAX_PAGES_PER_DOC = 250
 
 
 def _normalize_date_text(raw: Optional[str]) -> Optional[str]:
@@ -259,6 +260,7 @@ class HandwritingRenderer:
         self._spooled_final_paths: List[Path] = []
         self._completed_page_sections: List[PageTextSections] = []
         self._spool_single_pass: bool = False
+        self._active_block_type: str = "init"
 
         # Bounded per-renderer font memoization to avoid per-glyph font_manager.load() calls.
         self._max_dynamic_font_cache = 32
@@ -384,6 +386,13 @@ class HandwritingRenderer:
             gc.collect()
 
     def _new_page(self) -> PageCanvas:
+        if self._page_count >= MAX_PAGES_PER_DOC:
+            cur_y = self._active_page.cursor_y if self._active_page is not None else 0.0
+            raise RuntimeError(
+                f"Runaway page generation aborted after {self._page_count} pages "
+                f"(limit={MAX_PAGES_PER_DOC}, block={self._active_block_type}, "
+                f"cursor_y={cur_y:.1f}, max_width={self.layout.content_width_px:.1f})."
+            )
         if self._active_page is not None:
             self._flush_active_page()
         self.physics.reset_page()
@@ -818,6 +827,7 @@ class HandwritingRenderer:
                     dw = self._measure_text(digit, d_font)
                     g_img, ax, ay = self.physics.render_glyph(digit, d_font, self.ink, 0.0, int(min(255, round(self.ink.base_alpha * alpha_scale))), rgb_override=rgb_override, bold=True)
                     page.ink.alpha_composite(g_img, dest=(int(round(cx_c - dw / 2.0 - ax)), int(round(baseline_y - font.size * 0.06 - ay))))
+                    g_img.close()
                     x += r_circ * 2.0 + 9.0
                     char_idx += 1
                     continue
@@ -866,6 +876,7 @@ class HandwritingRenderer:
                 dest_x = int(round(x + dx - ax))
                 dest_y = int(round(baseline_y + dy - ay))
                 page.ink.alpha_composite(glyph_img, dest=(dest_x, dest_y))
+                glyph_img.close()
                 x += adv + (0.0 if disable_jitter or span_is_code else dx * 0.4)
                 char_idx += 1
 
@@ -1047,21 +1058,41 @@ class HandwritingRenderer:
             self._advance_lines(page, 1.0)
 
     def _wrap_code_lines(self, code: str, max_chars: int) -> List[str]:
+        max_chars = max(4, int(max_chars))
         out: List[str] = []
         for raw in code.split("\n"):
             expanded = raw.expandtabs(4)
+            if not expanded.strip():
+                out.append("")
+                continue
             if len(expanded) <= max_chars:
                 out.append(expanded)
                 continue
             lead_spaces = len(expanded) - len(expanded.lstrip(" "))
             prefix = " " * min(lead_spaces + 2, max(0, max_chars // 3))
+            cur_lead = lead_spaces
             cur = expanded
             while len(cur) > max_chars:
-                split_at = cur.rfind(" ", 0, max_chars)
-                if split_at <= lead_spaces:
+                # Search strictly past the current line's leading indent so continuation
+                # spaces inside `prefix` can never be matched as a break point forever.
+                split_at = cur.rfind(" ", cur_lead + 1, max_chars)
+                if split_at == -1:
                     split_at = max_chars
-                out.append(cur[:split_at])
-                cur = prefix + cur[split_at:].lstrip(" ")
+                chunk = cur[:split_at]
+                rest = cur[split_at:].lstrip(" ")
+                if not chunk.strip() and not rest:
+                    cur = ""
+                    break
+                if len(prefix) + len(rest) >= len(cur):
+                    split_at = max_chars
+                    chunk = cur[:split_at]
+                    rest = cur[split_at:].lstrip(" ")
+                out.append(chunk)
+                if not rest:
+                    cur = ""
+                    break
+                cur = prefix + rest
+                cur_lead = len(prefix)
             if cur:
                 out.append(cur)
         return out or [""]
@@ -1089,26 +1120,32 @@ class HandwritingRenderer:
             tint_img = diag.tint_layer
             ink_img = diag.ink_layer
             draw_w, draw_h = diag.width, diag.height
+            try:
+                # Never split a diagram mid-graphic: scale down cleanly if taller than a single full page.
+                max_diag_h = max(180.0, full_page_capacity - 24.0)
+                if draw_h > max_diag_h:
+                    ratio = max_diag_h / float(draw_h)
+                    draw_w = max(1, int(round(draw_w * ratio)))
+                    draw_h = max(1, int(round(draw_h * ratio)))
+                    prev_tint, prev_ink = tint_img, ink_img
+                    tint_img = prev_tint.resize((draw_w, draw_h), Image.Resampling.LANCZOS)
+                    ink_img = prev_ink.resize((draw_w, draw_h), Image.Resampling.LANCZOS)
+                    prev_tint.close()
+                    prev_ink.close()
 
-            # Never split a diagram mid-graphic: scale down cleanly if taller than a single full page.
-            max_diag_h = max(180.0, full_page_capacity - 24.0)
-            if draw_h > max_diag_h:
-                ratio = max_diag_h / float(draw_h)
-                draw_w = max(1, int(round(draw_w * ratio)))
-                draw_h = max(1, int(round(draw_h * ratio)))
-                tint_img = tint_img.resize((draw_w, draw_h), Image.Resampling.LANCZOS)
-                ink_img = ink_img.resize((draw_w, draw_h), Image.Resampling.LANCZOS)
-
-            page = self._current_page()
-            top_y = page.cursor_y - lh * 0.32
-            if top_y + draw_h > self.layout.bottom_px and page.line_index > 0:
-                page = self._new_page()
+                page = self._current_page()
                 top_y = page.cursor_y - lh * 0.32
+                if top_y + draw_h > self.layout.bottom_px and page.line_index > 0:
+                    page = self._new_page()
+                    top_y = page.cursor_y - lh * 0.32
 
-            draw_x = int(round(self.layout.left_px + max(0.0, (self.layout.content_width_px - draw_w) / 2.0)))
-            draw_y = int(round(max(self.layout.header_line_px + 8.0, top_y)))
-            page.tint.alpha_composite(tint_img, dest=(draw_x, draw_y))
-            page.ink.alpha_composite(ink_img, dest=(draw_x, draw_y))
+                draw_x = int(round(self.layout.left_px + max(0.0, (self.layout.content_width_px - draw_w) / 2.0)))
+                draw_y = int(round(max(self.layout.header_line_px + 8.0, top_y)))
+                page.tint.alpha_composite(tint_img, dest=(draw_x, draw_y))
+                page.ink.alpha_composite(ink_img, dest=(draw_x, draw_y))
+            finally:
+                tint_img.close()
+                ink_img.close()
 
             for raw_txt in diag.text_lines:
                 safe_txt = normalize_text_line(raw_txt, strip_leading=True)
@@ -1472,7 +1509,11 @@ class HandwritingRenderer:
                 with Image.open(resolved) as src:
                     rgba = src.convert("RGBA")
                     white_bg = Image.new("RGBA", rgba.size, (255, 255, 255, 255))
-                    loaded = Image.alpha_composite(white_bg, rgba).convert("RGB")
+                    composited = Image.alpha_composite(white_bg, rgba)
+                    rgba.close()
+                    white_bg.close()
+                    loaded = composited.convert("RGB")
+                    composited.close()
             except Exception as exc:
                 error_note = str(exc)
         else:
@@ -1517,20 +1558,27 @@ class HandwritingRenderer:
         draw_w = max(1, int(round(src_w * scale)))
         draw_h = max(1, int(round(src_h * scale)))
         resized = loaded.resize((draw_w, draw_h), Image.Resampling.LANCZOS) if (draw_w, draw_h) != (src_w, src_h) else loaded
+        if resized is not loaded:
+            loaded.close()
         total_h = draw_h + caption_h + 16.0
 
-        page = self._current_page()
-        top_y = page.cursor_y - lh * 0.25
-        if top_y + total_h > self.layout.bottom_px and page.line_index > 0:
-            page = self._new_page()
+        try:
+            page = self._current_page()
             top_y = page.cursor_y - lh * 0.25
+            if top_y + total_h > self.layout.bottom_px and page.line_index > 0:
+                page = self._new_page()
+                top_y = page.cursor_y - lh * 0.25
 
-        dx = int(round(self.layout.left_px + (self.layout.content_width_px - draw_w) / 2.0))
-        dy = int(round(max(self.layout.header_line_px + 8.0, top_y)))
-        # Multiply composite onto hl_multiply so white backgrounds drop cleanly over rulings/paper texture.
-        region = page.hl_multiply.crop((dx, dy, dx + draw_w, dy + draw_h))
-        blended = ImageChops.multiply(region, resized)
-        page.hl_multiply.paste(blended, (dx, dy))
+            dx = int(round(self.layout.left_px + (self.layout.content_width_px - draw_w) / 2.0))
+            dy = int(round(max(self.layout.header_line_px + 8.0, top_y)))
+            # Multiply composite onto hl_multiply so white backgrounds drop cleanly over rulings/paper texture.
+            region = page.hl_multiply.crop((dx, dy, dx + draw_w, dy + draw_h))
+            blended = ImageChops.multiply(region, resized)
+            region.close()
+            page.hl_multiply.paste(blended, (dx, dy))
+            blended.close()
+        finally:
+            resized.close()
 
         if block.alt.strip():
             cap = block.alt.strip()
@@ -1659,8 +1707,10 @@ class HandwritingRenderer:
         self._suppress_page1_date = _doc_has_matching_header_date(blocks, clean_date)
 
         try:
+            self._active_block_type = "init"
             self._new_page()
             for block in blocks:
+                self._active_block_type = type(block).__name__
                 if isinstance(block, HeadingBlock):
                     self._render_heading(block)
                 elif isinstance(block, ParagraphBlock):
@@ -1683,6 +1733,7 @@ class HandwritingRenderer:
             self._flush_active_page()
             final_paths, page_sections = self._finalize_spooled_pages(target_dir)
         finally:
+            self._active_block_type = "idle"
             if self._active_page is not None:
                 _close_page_canvas(self._active_page)
                 self._active_page = None
