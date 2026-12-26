@@ -72,11 +72,14 @@ class PageTextSections:
         return "\n".join(sec for sec in sections if sec)
 
 
+_ZERO_WIDTH_CHARS = ("\u00ad", "\u200b", "\u200c", "\u200d", "\ufeff")
+
+
 def normalize_text_line(text: str, strip_leading: bool = True) -> str:
     """Normalize circled/numbered list markers and whitespace for clean invisible text extraction."""
     out: List[str] = []
     for ch in text:
-        if ch == "\u00ad":
+        if ch in _ZERO_WIDTH_CHARS:
             continue
         if ch in _ASCII_SUBS:
             out.append(_ASCII_SUBS[ch])

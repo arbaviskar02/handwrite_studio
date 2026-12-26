@@ -21,6 +21,102 @@ A4_HEIGHT_PX = 3508
 
 PAPER_PRESETS: Tuple[str, ...] = ("ruled", "margin_only", "grid", "dotted", "plain")
 PAPER_CHOICES: Tuple[str, ...] = ("ruled", "unruled", "plain", "margin_only", "grid", "dotted")
+PROFILE_CHOICES: Tuple[str, ...] = ("screen", "xerox", "reader")
+
+
+@dataclass(frozen=True)
+class RenderProfile:
+    """Opinionated rendering preset bundling paper, ink, geometry, and v2 polish flags."""
+
+    name: str
+    paper: str
+    ink: str
+    highlighter: str
+    red_headings: bool
+    scan_effect: bool
+    page_numbers: bool
+    footer: bool
+    section_dividers: bool
+    exam_trap_rails: bool
+    first_line_mm: float = 34.0
+    line_height_mm: float = 8.0
+    margin_line_mm: float = 24.0
+    left_margin_mm: float = 28.0
+    right_margin_mm: float = 16.0
+    bottom_margin_mm: float = 16.0
+    font_size_px: Optional[int] = None
+
+
+RENDER_PROFILES: dict[str, RenderProfile] = {
+    "screen": RenderProfile(
+        name="screen",
+        paper="ruled",
+        ink="dark_gel",
+        highlighter="yellow_pastel",
+        red_headings=True,
+        scan_effect=False,
+        page_numbers=True,
+        footer=True,
+        section_dividers=False,
+        exam_trap_rails=True,
+        first_line_mm=34.0,
+        line_height_mm=8.0,
+        margin_line_mm=24.0,
+        left_margin_mm=28.0,
+        right_margin_mm=16.0,
+        bottom_margin_mm=16.0,
+        font_size_px=None,
+    ),
+    "xerox": RenderProfile(
+        name="xerox",
+        paper="plain",
+        ink="black_fine",
+        highlighter="none",
+        red_headings=False,
+        scan_effect=True,
+        page_numbers=True,
+        footer=True,
+        section_dividers=False,
+        exam_trap_rails=True,
+        first_line_mm=32.0,
+        line_height_mm=8.0,
+        margin_line_mm=20.0,
+        left_margin_mm=24.0,
+        right_margin_mm=16.0,
+        bottom_margin_mm=16.0,
+        font_size_px=None,
+    ),
+    "reader": RenderProfile(
+        name="reader",
+        paper="margin_only",
+        ink="black_fine",
+        highlighter="yellow_pastel",
+        red_headings=True,
+        scan_effect=False,
+        page_numbers=True,
+        footer=True,
+        section_dividers=True,
+        exam_trap_rails=True,
+        first_line_mm=32.0,
+        line_height_mm=7.6,
+        margin_line_mm=20.0,
+        left_margin_mm=24.0,
+        right_margin_mm=18.0,
+        bottom_margin_mm=18.0,
+        font_size_px=48,
+    ),
+}
+
+
+def resolve_render_profile(name: Optional[str]) -> Optional[RenderProfile]:
+    """Return a named ``RenderProfile`` (or ``None`` when no profile is selected)."""
+    if not name:
+        return None
+    key = name.strip().lower()
+    if key not in RENDER_PROFILES:
+        valid = ", ".join(PROFILE_CHOICES)
+        raise ValueError(f"Unknown profile '{name}'. Choose from: {valid}.")
+    return RENDER_PROFILES[key]
 
 
 def normalize_paper_preset(preset: str) -> str:

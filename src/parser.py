@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass, field
-from typing import List, Optional, Tuple, Union
+from typing import List, Optional, Sequence, Tuple, Union
 
 HEADING_RE = re.compile(r"^(#{1,6})\s+(.*?)\s*#*\s*$")
 FENCE_RE = re.compile(r"^[ \t]*(`{3,}|~{3,})[ \t]*([^`\r\n]*?)[ \t]*$")
@@ -32,7 +32,11 @@ NUMBERED_RE = re.compile(r"^([ \t]*)(\d+)[.)]\s+(.*)$")
 CIRCLED_LIST_RE = re.compile(r"^([ \t]*)([①②③④⑤⑥⑦⑧])\s*(.*)$")
 HR_RE = re.compile(r"^\s*(?:-\s*-\s*-+|\*\s*\*\s*\*+|_\s*_\s*_+)\s*$")
 CALLOUT_LABEL_RE = re.compile(
-    r"^(?:\*\*|__)?(Note|Important|Tip|Warning|Caution)(?:\*\*|__)?\s*:\s*(?:\*\*|__)?\s*(.*)$",
+    r"^(?:\*\*|__)?(Exam[\s-]+Trap|Gotcha|Note|Important|Tip|Warning|Caution|Trap)(?:\*\*|__)?\s*:\s*(?:\*\*|__)?\s*(.*)$",
+    re.IGNORECASE,
+)
+EXAM_TRAP_LINE_RE = re.compile(
+    r"^[ \t]*(?:\*\*|__)?(Exam[\s-]+Trap|Trap)(?:\*\*|__)?\s*:\s*(?:\*\*|__)?\s*(.*)$",
     re.IGNORECASE,
 )
 TABLE_SEP_CELL_RE = re.compile(r"^:?-{2,}:?$")
@@ -43,6 +47,29 @@ CIRCLE_CLOSE_TAG = "[/circle]"
 UNDERLINE_OPEN_RE = re.compile(r"<u>", re.IGNORECASE)
 UNDERLINE_CLOSE_RE = re.compile(r"</u>", re.IGNORECASE)
 _UNDERSCORE_METHOD_RE = re.compile(r"_[A-Za-z][A-Za-z0-9_]*\(\)")
+# Annotation pattern (e.g. @Entity, @OneToMany(mappedBy = "owner"), @JoinColumn(name = "id")).
+_JAVA_ANNOTATION_RE = re.compile(r"@[A-Za-z_][A-Za-z0-9_]*(?:\([^\n)]{0,120}\))?")
+# Java generic type (supports 1 level of nested generics such as ResponseEntity<List<User>>).
+_JAVA_GENERIC_RE = re.compile(
+    r"\b[A-Z][A-Za-z0-9_]*<(?:[A-Za-z0-9_?., \[\]]+|<[A-Za-z0-9_?., \[\]]+>)+>"
+)
+_KNOWN_PROTECTED_IDENTS = (
+    "setMaxInactiveInterval()",
+    "setMaxInactiveInterval",
+    "jspInit()",
+    "jspInit",
+    "jspDestroy()",
+    "jspDestroy",
+    "isThreadSafe",
+    "ResponseEntity",
+    "JpaRepository",
+)
+_PROTECTED_IDENT_RE = re.compile(
+    r"(?<![A-Za-z0-9_])(?:"
+    + "|".join(re.escape(tok) for tok in sorted(_KNOWN_PROTECTED_IDENTS, key=len, reverse=True))
+    + r")(?![A-Za-z0-9_])"
+)
+_TOKEN_SENTINEL_RE = re.compile(r"\x01HWTOK(\d+)\x01")
 
 CIRCLED_DIGIT_MAP = {
     "①": 1,
@@ -101,7 +128,7 @@ class NumberedItemBlock:
     number: int
     spans: List[InlineSpan]
     indent: int = 0
-    circled: bool = True
+    circled: bool = False
 
 
 @dataclass(frozen=True)
@@ -114,11 +141,13 @@ class CodeBlock:
 
 @dataclass(frozen=True)
 class CalloutBlock:
-    """Blockquote or labeled callout (``> Note:``, ``> Important:``, etc.)."""
+    """Blockquote or labeled callout (``> Note:``, ``> Important:``, ``> Exam Trap:``, etc.)."""
 
     kind: str
     label: str
     paragraphs: List[List[InlineSpan]] = field(default_factory=list)
+    is_exam_trap: bool = False
+    meta: dict = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -474,12 +503,186 @@ def _parse_inline_recursive(
     return spans
 
 
+def _protect_inline_tokens(text: str) -> Tuple[str, List[Tuple[str, bool]]]:
+    """Deterministic pre-parse pass shielding code, JSP tags, Java generics/annotations, and identifiers.
+
+    Each protected span is replaced with a private sentinel ``\\x01HWTOK{idx}\\x01`` so Markdown
+    emphasis, link, and math-like scanners cannot mangle or split it. Returns ``(masked_text, tokens)``
+    where each entry is ``(literal_text, is_inline_code)``.
+    """
+    # Remove null/sentinel control bytes and invisible soft hyphens before scanning.
+    src = text.replace("\x01", "").replace("\u00ad", "")
+    tokens: List[Tuple[str, bool]] = []
+    out: List[str] = []
+    i = 0
+    n = len(src)
+
+    def stash(raw: str, is_code: bool = False) -> str:
+        idx = len(tokens)
+        tokens.append((raw, is_code))
+        return f"\x01HWTOK{idx}\x01"
+
+    while i < n:
+        # 1) Backtick inline code spans (highest priority — verbatim literal contents).
+        if src[i] == "`":
+            end = src.find("`", i + 1)
+            if end != -1:
+                out.append(stash(src[i + 1 : end], is_code=True))
+                i = end + 1
+                continue
+
+        # 2) Escaped JSP directives/scriptlets (\<%@ ... %\>, \<%= ... %>, etc.).
+        if src.startswith(r"\<%", i):
+            end_jsp = src.find("%>", i + 3)
+            esc_end = src.find(r"%\>", i + 3)
+            if esc_end != -1 and (end_jsp == -1 or esc_end < end_jsp):
+                raw_tag, next_i = src[i : esc_end + 3], esc_end + 3
+            elif end_jsp != -1:
+                raw_tag, next_i = src[i : end_jsp + 2], end_jsp + 2
+            else:
+                raw_tag, next_i = "", i
+            if raw_tag:
+                clean_tag = (
+                    raw_tag.replace(r"\<", "<")
+                    .replace(r"\>", ">")
+                    .replace(r"\%", "%")
+                    .replace(r"\=", "=")
+                    .replace(r"\_", "_")
+                )
+                out.append(stash(clean_tag, is_code=False))
+                i = next_i
+                continue
+
+        # 3) Unescaped JSP tags (<%= ... %>, <%! ... %>, <%@ ... %>, <% ... %>).
+        if src.startswith("<%", i):
+            end_jsp = src.find("%>", i + 2)
+            esc_end = src.find(r"%\>", i + 2)
+            if end_jsp != -1 and (esc_end == -1 or end_jsp < esc_end):
+                out.append(stash(src[i : end_jsp + 2], is_code=False))
+                i = end_jsp + 2
+                continue
+            if esc_end != -1:
+                clean_tag = (
+                    src[i : esc_end + 3]
+                    .replace(r"\<", "<")
+                    .replace(r"\>", ">")
+                    .replace(r"\%", "%")
+                    .replace(r"\=", "=")
+                    .replace(r"\_", "_")
+                )
+                out.append(stash(clean_tag, is_code=False))
+                i = esc_end + 3
+                continue
+
+        # 4) Java/Spring/Jakarta annotations (@Entity, @OneToMany(mappedBy = "owner"), @JoinColumn(...)).
+        if src[i] == "@" and (i == 0 or not src[i - 1].isalnum()):
+            m_ann = _JAVA_ANNOTATION_RE.match(src, i)
+            if m_ann:
+                out.append(stash(m_ann.group(0), is_code=False))
+                i = m_ann.end()
+                continue
+
+        # 5) Java generic types (e.g. JpaRepository<Doctor, Integer>, ResponseEntity<List<User>>).
+        if src[i].isupper() and (i == 0 or not src[i - 1].isalnum()):
+            m_gen = _JAVA_GENERIC_RE.match(src, i)
+            if m_gen:
+                out.append(stash(m_gen.group(0), is_code=False))
+                i = m_gen.end()
+                continue
+
+        # 6) Unclosed leading-underscore methods (e.g. _jspService()) — skip balanced _service()_ italics.
+        if src[i] == "_" and (i == 0 or not src[i - 1].isalnum()):
+            m_method = _UNDERSCORE_METHOD_RE.match(src, i)
+            if m_method and not (m_method.end() < n and src[m_method.end()] == "_"):
+                out.append(stash(m_method.group(0), is_code=False))
+                i = m_method.end()
+                continue
+
+        # 7) Known high-risk identifiers (jspInit(), setMaxInactiveInterval(), isThreadSafe, ResponseEntity).
+        if src[i].isalpha() and (i == 0 or not src[i - 1].isalnum()):
+            m_ident = _PROTECTED_IDENT_RE.match(src, i)
+            if m_ident:
+                out.append(stash(m_ident.group(0), is_code=False))
+                i = m_ident.end()
+                continue
+
+        # 8) Skip escaped punctuation pair so e.g. \_jspService() keeps its escape for the inline parser.
+        if src[i] == "\\" and i + 1 < n:
+            out.append(src[i : i + 2])
+            i += 2
+            continue
+
+        out.append(src[i])
+        i += 1
+
+    return "".join(out), tokens
+
+
+def _restore_inline_tokens(spans: Sequence[InlineSpan], tokens: Sequence[Tuple[str, bool]]) -> List[InlineSpan]:
+    """Expand sentinel placeholders back into literal ``InlineSpan`` segments."""
+    if not tokens:
+        return list(spans)
+    restored: List[InlineSpan] = []
+    for sp in spans:
+        if "\x01HWTOK" not in sp.text:
+            _append_span(restored, sp)
+            continue
+        pos = 0
+        for m in _TOKEN_SENTINEL_RE.finditer(sp.text):
+            if m.start() > pos:
+                _append_span(
+                    restored,
+                    InlineSpan(
+                        text=sp.text[pos : m.start()],
+                        bold=sp.bold,
+                        italic=sp.italic,
+                        highlight=sp.highlight,
+                        highlight_color=sp.highlight_color,
+                        underline=sp.underline,
+                        circled=sp.circled,
+                        code=sp.code,
+                    ),
+                )
+            tok_idx = int(m.group(1))
+            if 0 <= tok_idx < len(tokens):
+                tok_text, tok_is_code = tokens[tok_idx]
+                _append_span(
+                    restored,
+                    InlineSpan(
+                        text=tok_text,
+                        bold=sp.bold,
+                        italic=sp.italic,
+                        highlight=sp.highlight,
+                        highlight_color=sp.highlight_color,
+                        underline=sp.underline,
+                        circled=sp.circled,
+                        code=sp.code or tok_is_code,
+                    ),
+                )
+            pos = m.end()
+        if pos < len(sp.text):
+            _append_span(
+                restored,
+                InlineSpan(
+                    text=sp.text[pos:],
+                    bold=sp.bold,
+                    italic=sp.italic,
+                    highlight=sp.highlight,
+                    highlight_color=sp.highlight_color,
+                    underline=sp.underline,
+                    circled=sp.circled,
+                    code=sp.code,
+                ),
+            )
+    return restored
+
+
 def parse_inline(text: str) -> List[InlineSpan]:
-    """Parse inline Markdown formatting while preserving literal JSP/HTML/Java tags."""
-    # Strip invisible soft hyphens and convert standard Markdown links [label](url)
-    # without harming [hl:green]...[/hl] or [circle]...[/circle].
-    cleaned = LINK_RE.sub(r"\1", text.replace("\u00ad", ""))
-    return _parse_inline_recursive(cleaned)
+    """Parse inline Markdown formatting while preserving literal JSP/HTML/Java tags and generics."""
+    masked, tokens = _protect_inline_tokens(text)
+    cleaned = LINK_RE.sub(r"\1", masked)
+    spans = _parse_inline_recursive(cleaned)
+    return _restore_inline_tokens(spans, tokens)
 
 
 def _split_table_row(line: str) -> List[str]:
@@ -530,9 +733,19 @@ def _indent_level(prefix: str) -> int:
     return len(prefix.replace("\t", "    ")) // 2
 
 
-def _parse_callout(lines: List[str]) -> CalloutBlock:
-    kind = "quote"
-    label = ""
+def _extract_callout_meta(raw_kind: str, paragraphs: Sequence[Sequence[InlineSpan]]) -> dict:
+    plain = " ".join("".join(s.text for s in p).strip() for p in paragraphs).strip()
+    nums = re.findall(r"(?<![A-Za-z0-9_])\d+(?![A-Za-z0-9_])", plain)
+    meta: dict = {"raw_kind": raw_kind}
+    if nums:
+        meta["numbers"] = nums
+    return meta
+
+
+def _parse_callout(lines: List[str], force_exam_trap: bool = False) -> CalloutBlock:
+    kind = "exam_trap" if force_exam_trap else "quote"
+    label = "Exam Trap:" if force_exam_trap else ""
+    raw_kind = "exam_trap" if force_exam_trap else "quote"
     paragraphs: List[List[InlineSpan]] = []
     current_para: List[str] = []
 
@@ -553,8 +766,14 @@ def _parse_callout(lines: List[str]) -> CalloutBlock:
             first_nonempty_seen = True
             match = CALLOUT_LABEL_RE.match(text)
             if match:
-                kind = match.group(1).lower()
-                label = f"{match.group(1).capitalize()}:"
+                raw_lbl = re.sub(r"[\s-]+", " ", match.group(1).strip()).lower()
+                raw_kind = raw_lbl
+                if raw_lbl in ("exam trap", "trap", "gotcha"):
+                    kind = "exam_trap"
+                    label = "Exam Trap:" if raw_lbl != "gotcha" else "Gotcha:"
+                else:
+                    kind = raw_lbl
+                    label = f"{raw_lbl.capitalize()}:"
                 remainder = match.group(2).strip()
                 if remainder:
                     current_para.append(remainder)
@@ -562,7 +781,14 @@ def _parse_callout(lines: List[str]) -> CalloutBlock:
         current_para.append(text)
     flush_para()
 
-    return CalloutBlock(kind=kind, label=label, paragraphs=paragraphs)
+    is_trap = force_exam_trap or kind == "exam_trap"
+    return CalloutBlock(
+        kind=kind,
+        label=label,
+        paragraphs=paragraphs,
+        is_exam_trap=is_trap,
+        meta=_extract_callout_meta(raw_kind, paragraphs),
+    )
 
 
 def _starts_structural_block(line: str) -> bool:
@@ -573,6 +799,7 @@ def _starts_structural_block(line: str) -> bool:
         or HEADING_RE.match(line)
         or FENCE_RE.match(line)
         or IMAGE_LINE_RE.match(line)
+        or EXAM_TRAP_LINE_RE.match(line)
         or line.lstrip().startswith(">")
         or HR_RE.match(line)
     )
@@ -733,6 +960,18 @@ def parse_markdown(text: str) -> List[Block]:
                     i += 1
                 blocks.append(TableBlock(headers=headers, alignments=alignments, rows=rows))
                 continue
+
+        # Standalone Exam Trap line (e.g. '**Exam Trap:** 7 relationships exist' or 'Exam Trap: ...').
+        trap_match = EXAM_TRAP_LINE_RE.match(line)
+        if trap_match:
+            flush_paragraph()
+            trap_lines = [line.strip()]
+            i += 1
+            while i < n and lines[i].strip() and not _starts_structural_block(lines[i]) and not _is_bare_fence_label_before_fence(lines, i):
+                trap_lines.append(lines[i].strip())
+                i += 1
+            blocks.append(_parse_callout(trap_lines, force_exam_trap=True))
+            continue
 
         # Blockquote / callout.
         if line.lstrip().startswith(">"):

@@ -89,3 +89,7 @@ python3 -m unittest discover -s tests -v
 ```
 
 `tests/test_pdf_extraction_and_glyphs.py` verifies invisible PDF text extraction (`C-DAC`, JSP tags, header/footer `Page X of Y`), flags missing/corrupted glyphs on `tests/sample_cdac_jsp.md`, and tests `--batch --out-dir`. A zero-backend GitHub Pages demo lives in [`docs/`](docs/index.html).
+
+## v2 Reader Polish (`feat/v2-reader-polish`)
+
+This branch adds `--profile {screen,xerox,reader}`, deterministic JSP/Java/annotation token protection, block-cohesion guards (`keep_with_next`, atomic short code/directive/callout/diagram blocks, repeated table headers), toggleable `--section-dividers` / `--exam-trap-rails`, and `--qa-report [JSON_PATH]` (`--qa-strict` exits `3` on QA errors while keeping the PDF). See [`docs/v2_upgrade.md`](docs/v2_upgrade.md) for details and `3 Tr` QA limitations.

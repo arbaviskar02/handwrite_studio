@@ -124,6 +124,9 @@ class RenderConfig:
     cache_dir: Optional[Path] = None
     base_dir: Optional[Path] = None
     low_memory: bool = False
+    profile: Optional[str] = None
+    section_dividers: bool = False
+    exam_trap_rails: bool = False
     layout: PaperLayout = PaperLayout()
 
 
@@ -266,6 +269,11 @@ class HandwritingRenderer:
         self._spool_single_pass: bool = False
         self._active_block_type: str = "init"
         self._next_block_reserve_px: float = 0.0
+        self._code_block_placements: List[Dict[str, object]] = []
+        self._callout_placements: List[Dict[str, object]] = []
+        self._table_placements: List[Dict[str, object]] = []
+        self._image_placements: List[Dict[str, object]] = []
+        self._exam_trap_rails_drawn: int = 0
 
         # Bounded per-renderer font memoization to avoid per-glyph font_manager.load() calls.
         self._max_dynamic_font_cache = 32
@@ -285,6 +293,15 @@ class HandwritingRenderer:
     def page_count(self) -> int:
         """Total number of pages created during the current or most recent render."""
         return self._page_count
+
+    def placement_summary(self) -> Dict[str, object]:
+        """Return block placement telemetry for post-render QA auditing."""
+        return {
+            "code_blocks": list(self._code_block_placements),
+            "tables": list(self._table_placements),
+            "callouts": list(self._callout_placements),
+            "images": list(self._image_placements),
+        }
 
     def _get_inline_code_font(self, base_font_size: int) -> ImageFont.FreeTypeFont:
         cached = self._inline_code_font_cache.get(base_font_size)
@@ -946,6 +963,20 @@ class HandwritingRenderer:
             self._advance_lines(page, extra_top)
 
         ink_draw = ImageDraw.Draw(page.ink, "RGBA")
+        if self.config.section_dividers and block.level == 2 and page.line_index > 0:
+            div_y = page.cursor_y - font.size * 0.96 - 10.0
+            if div_y > self.layout.header_line_px + 14.0:
+                div_col = self._ink_rgba(alpha=max(55, int(self.ink.base_alpha * 0.28)))
+                self.physics.draw_hand_line(
+                    ink_draw,
+                    self.layout.left_px,
+                    div_y,
+                    self.layout.right_px,
+                    div_y,
+                    div_col,
+                    width=2,
+                    amplitude=0.55,
+                )
         ul_rgb = rgb_override if rgb_override is not None else self.ink.rgb
         ul_color = (ul_rgb[0], ul_rgb[1], ul_rgb[2], min(240, self.ink.base_alpha))
 
@@ -1359,27 +1390,62 @@ class HandwritingRenderer:
         keep_h = total_h if total_h <= full_page_capacity else min(total_h, lh * 4.0)
         page = self._ensure_space(keep_h)
         start_line_y = page.cursor_y - q_font.size * 0.72
-        accent_rgb = RED_HEADING_RGB if block.kind in ("important", "warning", "caution") else self.ink.rgb
+        is_trap = bool(getattr(block, "is_exam_trap", False) or block.kind == "exam_trap")
+        is_important = is_trap or block.kind in ("important", "warning", "caution")
+        accent_rgb = RED_HEADING_RGB if is_important else self.ink.rgb
         accent_col = (accent_rgb[0], accent_rgb[1], accent_rgb[2], min(240, self.ink.base_alpha))
+        use_trap_rail = is_trap and self.config.exam_trap_rails
 
-        def draw_margin_decoration(target_page: PageCanvas, y0: float, y1: float, draw_star: bool) -> None:
+        def draw_margin_decoration(target_page: PageCanvas, y0: float, y1: float, draw_badge: bool) -> None:
+            if use_trap_rail:
+                tint_draw = ImageDraw.Draw(target_page.tint, "RGBA")
+                tint_draw.rounded_rectangle(
+                    [bracket_x - 4.0, y0 - 6.0, self.layout.right_px - 6.0, y1 + 8.0],
+                    radius=8,
+                    fill=(255, 236, 232, 118),
+                )
+                ink_draw = ImageDraw.Draw(target_page.ink, "RGBA")
+                # Crisp double-stroke crimson left-rail accent bar.
+                self.physics.draw_hand_line(ink_draw, bracket_x - 2.0, y0 - 4.0, bracket_x - 2.0, y1 + 6.0, accent_col, width=7, amplitude=0.7)
+                self.physics.draw_hand_line(
+                    ink_draw,
+                    bracket_x + 7.0,
+                    y0 - 2.0,
+                    bracket_x + 7.0,
+                    y1 + 4.0,
+                    (accent_rgb[0], accent_rgb[1], accent_rgb[2], 145),
+                    width=2,
+                    amplitude=0.6,
+                )
+                if draw_badge:
+                    # Subtle margin diamond badge with "!" alert mark.
+                    dx = self.layout.left_px - 10.0
+                    dy = y0 + 22.0
+                    r = 16.0
+                    ink_draw.polygon([(dx, dy - r), (dx + r, dy), (dx, dy + r), (dx - r, dy)], outline=accent_col, fill=(255, 240, 236, 230), width=3)
+                    ink_draw.line([(dx, dy - 8.0), (dx, dy + 2.0)], fill=accent_col, width=4)
+                    ink_draw.ellipse([dx - 2.5, dy + 5.5, dx + 2.5, dy + 10.5], fill=accent_col)
+                    self._exam_trap_rails_drawn += 1
+                return
+
             ink_draw = ImageDraw.Draw(target_page.ink, "RGBA")
             self.physics.draw_hand_bracket(ink_draw, bracket_x, y0, y1, color=accent_col, width=4, lip=14.0)
-            if draw_star:
+            if draw_badge:
                 star_cx = self.layout.left_px - 4.0
                 star_cy = y0 + 26.0
                 self.physics.draw_hand_star(ink_draw, star_cx, star_cy, radius=18.0, color=accent_col, width=3)
 
-        is_important = block.kind in ("important", "warning", "caution")
         chunk_start_y = start_line_y
         active_page = page
         drew_star = False
+        pages_used: List[int] = [self._page_count]
 
         for line_spans, is_gap in all_lines:
             if active_page.cursor_y > self.layout.bottom_px and active_page.line_index > 0:
                 draw_margin_decoration(active_page, chunk_start_y, active_page.cursor_y - lh * 0.70, is_important and not drew_star)
                 drew_star = True
                 active_page = self._new_page()
+                pages_used.append(self._page_count)
                 chunk_start_y = active_page.cursor_y - q_font.size * 0.72
 
             if is_gap:
@@ -1407,6 +1473,15 @@ class HandwritingRenderer:
 
         end_line_y = active_page.cursor_y - lh + q_font.size * 0.30
         draw_margin_decoration(active_page, chunk_start_y, max(chunk_start_y + 42.0, end_line_y), is_important and not drew_star)
+        self._callout_placements.append(
+            {
+                "kind": block.kind,
+                "label": block.label,
+                "is_exam_trap": is_trap,
+                "pages": pages_used,
+                "chunks": len(pages_used),
+            }
+        )
         self._advance_lines(active_page, 0.38)
 
     def _compute_table_col_widths(self, table: TableBlock, total_w: float) -> List[float]:
@@ -1510,7 +1585,7 @@ class HandwritingRenderer:
         x0 = self.layout.left_px + 8.0
         x1 = x0 + sum(col_widths)
         lh = self.layout.line_height_px
-        page = self._ensure_space(lh * 2.2)
+        page = self._ensure_space(lh * 2.6)
 
         def start_table_on_page(p: PageCanvas) -> float:
             y_top = p.cursor_y - lh * 0.45
@@ -1519,13 +1594,28 @@ class HandwritingRenderer:
             self.physics.draw_hand_line(ink_draw, x0, y_top, x1, y_top, grid_col, width=3, amplitude=1.0)
             return self._draw_table_row(p, y_top, col_widths, block.alignments, block.headers, is_header=True)
 
+        pages_used: List[int] = [self._page_count]
+        rows_on_page = 0
         y_cur = start_table_on_page(page)
         for row in block.rows:
-            if y_cur + lh * 0.98 > self.layout.bottom_px and page.line_index > 0:
+            if y_cur + lh * 0.98 > self.layout.bottom_px and (page.line_index > 0 or rows_on_page > 0):
                 page = self._new_page()
+                pages_used.append(self._page_count)
+                rows_on_page = 0
                 y_cur = start_table_on_page(page)
             y_cur = self._draw_table_row(page, y_cur, col_widths, block.alignments, row, is_header=False)
+            rows_on_page += 1
+            page.cursor_y = y_cur
+            page.line_index = max(page.line_index, rows_on_page)
 
+        self._table_placements.append(
+            {
+                "headers": ["".join(s.text for s in h).strip() for h in block.headers],
+                "row_count": len(block.rows),
+                "pages": pages_used,
+                "chunks": len(pages_used),
+            }
+        )
         next_idx = max(page.line_index + 1, int(math.ceil((y_cur + lh * 0.45 - self.layout.first_line_px) / lh)))
         page.line_index = next_idx
         page.cursor_y = self.layout.first_line_px + next_idx * lh
@@ -1728,7 +1818,7 @@ class HandwritingRenderer:
         return final_paths, final_sections
 
     def _estimate_next_block_reserve(self, next_block: Optional[Block]) -> float:
-        """Reserve space below a heading so it does not strand above a short code/callout block."""
+        """Reserve space below a heading so it does not strand above its first content block."""
         lh = self.layout.line_height_px
         if next_block is None:
             return 0.0
@@ -1749,6 +1839,18 @@ class HandwritingRenderer:
                 spans = ([InlineSpan(text=f"{next_block.label} ", bold=True)] + list(para)) if (p_idx == 0 and next_block.label) else list(para)
                 line_cnt += len(self._wrap_spans(spans, max_w, self.quote_font))
             return max(lh * 2.0, min(line_cnt, 10) * lh + lh * 0.38)
+        if isinstance(next_block, ParagraphBlock):
+            max_w = max(220.0, self.layout.content_width_px - 12.0)
+            para_lines = self._wrap_spans(next_block.spans, max_w, self.body_font)
+            line_cnt = max(1, len(para_lines))
+            if line_cnt <= 3:
+                return line_cnt * lh + lh * 0.35
+            return lh * 2.4
+        if isinstance(next_block, TableBlock):
+            row_step = max(lh * 0.76, self.small_font.size * 1.45)
+            sample_rows = min(len(next_block.rows), 2)
+            # Header + up to 2 body rows so heading stays anchored with the table start.
+            return (1 + sample_rows) * (row_step + 35.0) + lh * 0.45
         return lh * 2.0
 
     def render_blocks_to_spool(
@@ -1769,8 +1871,11 @@ class HandwritingRenderer:
         self._completed_page_sections = []
         self._spool_single_pass = not (self.config.page_numbers or self.config.footer)
         self._heading_underlines: List[Dict[str, object]] = []
-        self._code_block_placements: List[Dict[str, object]] = []
-        self._image_placements: List[Dict[str, object]] = []
+        self._code_block_placements = []
+        self._callout_placements = []
+        self._table_placements = []
+        self._image_placements = []
+        self._exam_trap_rails_drawn = 0
         self._next_block_reserve_px = 0.0
         clean_date = _normalize_date_text(self.config.date_text)
         self._suppress_page1_date = _doc_has_matching_header_date(blocks, clean_date)
