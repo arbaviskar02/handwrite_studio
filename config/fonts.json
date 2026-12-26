@@ -20,7 +20,7 @@
       "variable_weight": 400
     },
     "cursive": {
-      "file": "PlaywriteNZGuides-Regular.ttf",
+      "file": "Caveat-Regular.ttf",
       "display_name": "Cursive Slot",
       "description": "Headings, blockquotes, and callouts",
       "fallback_preset": "cursive",
